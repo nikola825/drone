@@ -15,8 +15,8 @@
         <!-- config for our rust wasm binary. go to https://trunk-rs.github.io/trunk/guide/assets/#rust for more customization -->
         
 <script type="module">
-import init, * as bindings from 'https://dron.dzoni.rs/configurator.js';
-const wasm = await init({ module_or_path: 'https://dron.dzoni.rs/configurator_bg.wasm' });
+import init, * as bindings from '/configurator.js';
+const wasm = await init({ module_or_path: '/configurator_bg.wasm' });
 
 
 window.wasmBindings = bindings;
@@ -26,7 +26,7 @@ dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
 
 </script>
         <!-- this is the base url relative to which other urls will be constructed. trunk will insert this from the public-url option -->
-        <base href="https://dron.dzoni.rs/" />
+        <base href="/" />
 
         
         
@@ -129,7 +129,7 @@ dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
                 }
             }
         </style>
-    <link rel="modulepreload" href="https://dron.dzoni.rs/configurator.js" crossorigin="anonymous" integrity="sha384-wkibDG5nMfLDHjfSXEtSqz49YJ8xsvOgsR3us+Aeq7JLnu5jfu8sztmfpxu6Wdmg"><link rel="preload" href="https://dron.dzoni.rs/configurator_bg.wasm" crossorigin="anonymous" integrity="sha384-OYRcjaNZaGmHdVH151+rWbpWdctn9l34mZ+iAwY410Ltup4ZlUyC0imlwhozqCgq" as="fetch" type="application/wasm"></head>
+    <link rel="modulepreload" href="/configurator.js" crossorigin="anonymous" integrity="sha384-utUjkZzMZXq+5n2wskmn9vivEzR60u+T62bvJcTapElNu6S22hXNUDsqd4PRIUMx"><link rel="preload" href="/configurator_bg.wasm" crossorigin="anonymous" integrity="sha384-hUnDHV7B3j9UtKqkxMrwNv/y9Yp97Aa6rhjUglmWyFPYKWpfuHCF2OY3DmAjKuzr" as="fetch" type="application/wasm"></head>
 
     <body>
         <!-- The WASM code will resize the canvas dynamically -->
