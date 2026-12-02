@@ -3,7 +3,7 @@
 
 use crate::{
     configurator::configurator_loop::configurator_loop, four_way::four_way_esc::FourWayParameters,
-    hal::make_hardware,
+    hal::make_hardware, shared_state::SHARED_STATE,
 };
 use cortex_m_rt::entry;
 use embassy_executor::SendSpawner;
@@ -18,6 +18,7 @@ mod dshot;
 mod expo_rates;
 mod flight_control;
 
+mod debug_logging;
 mod configurator;
 mod esc;
 mod filtering;
@@ -32,7 +33,7 @@ mod model;
 mod motors;
 mod msp;
 mod navigation_utils;
-mod osd;
+mod video;
 mod pid;
 mod shared_state;
 mod static_buffer;
@@ -61,19 +62,16 @@ async fn async_main(spawner_low: SendSpawner) {
         flight_control::FlightModeExit::Configurator(flight_mode_exit_data) => {
             configurator_loop(
                 flight_mode_exit_data.motor_set,
-                flight_mode_exit_data.shared_state,
                 flight_mode_exit_data.leds,
                 flight_mode_exit_data.phase,
             )
             .await;
         }
         flight_control::FlightModeExit::FourWayEsc(flight_mode_exit_data) => {
-            flight_mode_exit_data
-                .shared_state
-                .push_four_way_mode_parameters(FourWayParameters {
-                    leds: flight_mode_exit_data.leds,
-                    motors: flight_mode_exit_data.motor_set.into_four_way(),
-                });
+            SHARED_STATE.push_four_way_mode_parameters(FourWayParameters {
+                leds: flight_mode_exit_data.leds,
+                motors: flight_mode_exit_data.motor_set.into_four_way(),
+            });
         }
     }
 }

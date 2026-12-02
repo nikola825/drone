@@ -10,7 +10,8 @@ use log::info;
 
 use crate::{
     drone_connection::{
-        DroneCommunicationError, DroneConnection, MockDroneConnection, SerialMspConnection,
+        DroneCommunicationError, DroneConnection, LogFetchResult, MockDroneConnection,
+        SerialMspConnection,
         serial_connection::{SerialError, SerialPort},
     },
     gui::{
@@ -36,6 +37,7 @@ impl Gui {
             loading_screen: false,
             left_bar_expanded: true,
             bottom_bar_expanded: true,
+            log_panel_expanded: false,
         }
     }
 
@@ -245,6 +247,7 @@ impl Gui {
             spawn_async(async move {
                 let battery_status = connection.query_battery().await;
                 let status = connection.query_status().await;
+                let logs_result = connection.query_log().await;
 
                 Self::execute_on_gui(
                     &sender,
@@ -259,6 +262,19 @@ impl Gui {
                             status
                         } else {
                             gui.state.last_fc_status
+                        };
+
+                        let logs = logs_result?;
+                        match logs {
+                            LogFetchResult::Logs(logs) => {
+                                for log in logs {
+                                    gui.state.log_history += log.as_str();
+                                }
+                            }
+                            LogFetchResult::LoggingDisabled => {
+                                gui.state.log_history =
+                                    "Flight controller built with logging disabled".into();
+                            }
                         };
                         Ok(())
                     }),

@@ -11,7 +11,9 @@ use common::{
     shared_objects::{MotorDirection, MotorPosition, StoredConfig},
 };
 
-use crate::drone_connection::{DroneCommunicationResult, serial_connection::SerialPort};
+use crate::drone_connection::{
+    DroneCommunicationResult, LogFetchResult, serial_connection::SerialPort,
+};
 use crate::{
     drone_connection::{DroneCommunicationError, DroneConnection},
     time_wrapper::now,
@@ -149,6 +151,10 @@ impl DroneConnection for ConnectionOwnership {
             .drive_motor(motor_index, direction)
             .await
     }
+
+    async fn query_log(&mut self) -> DroneCommunicationResult<LogFetchResult> {
+        self.connection.as_mut().unwrap().query_log().await
+    }
 }
 
 #[derive(Debug)]
@@ -181,6 +187,7 @@ pub struct Gui {
     loading_screen: bool,
     left_bar_expanded: bool,
     bottom_bar_expanded: bool,
+    log_panel_expanded: bool,
 }
 
 struct SharedState {
@@ -190,6 +197,7 @@ struct SharedState {
     connected: bool,
     config: CachedConfig,
     motor_count: u8,
+    log_history: String,
 }
 
 impl Default for SharedState {
@@ -201,6 +209,7 @@ impl Default for SharedState {
             last_fc_status: Default::default(),
             config: Default::default(),
             motor_count: 0,
+            log_history: "".into(),
         }
     }
 }

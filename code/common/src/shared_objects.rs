@@ -1,3 +1,5 @@
+use core::str;
+
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned, little_endian};
 
 use crate::crc8::crc8_calculate;
@@ -186,5 +188,46 @@ impl core::fmt::Display for MotorPosition {
         let string_value = self.as_str();
 
         write!(f, "{string_value}")
+    }
+}
+
+pub const LOG_LINE_SIZE: usize = 64;
+
+#[allow(dead_code)]
+#[derive(
+    IntoBytes, Immutable, TryFromBytes, KnownLayout, Unaligned, Clone, Copy, Debug, PartialEq,
+)]
+#[repr(C)]
+pub struct DebugLog {
+    pub line: [u8; LOG_LINE_SIZE],
+}
+
+impl Default for DebugLog {
+    fn default() -> Self {
+        Self {
+            line: [0u8; LOG_LINE_SIZE],
+        }
+    }
+}
+
+impl DebugLog {
+    pub const fn new() -> Self {
+        Self {
+            line: [0u8; LOG_LINE_SIZE],
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.line[0] == 0
+    }
+
+    pub fn as_str(&self) -> &str{
+        let terminator_index = self.line.iter().position(|x|*x==0);
+        if let Some(terminator_index) = terminator_index {
+            str::from_utf8(&self.line[..terminator_index]).unwrap_or("#INVALID UTF8 STRING#")
+        }
+        else {
+            "#INVALID TERMINATOR#"
+        }
     }
 }

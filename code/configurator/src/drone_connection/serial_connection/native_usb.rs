@@ -70,6 +70,15 @@ impl From<serialport::Error> for SerialError {
 }
 
 impl UsbSerialConection {
+    pub async fn connect_to_port(port_path: &str) -> Result<Self, SerialError> {
+        let connection = serialport::new(port_path, 115200)
+            .timeout(Duration::from_secs(1))
+            .open()?;
+
+        Ok(UsbSerialConection {
+            serial_port: connection,
+        })
+    }
     pub async fn read_to_end(&mut self) -> Result<(), SerialError> {
         let mut dummy = Vec::new();
         self.serial_port.read_to_end(&mut dummy)?;

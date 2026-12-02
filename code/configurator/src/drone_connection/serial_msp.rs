@@ -15,7 +15,7 @@ use log::{error, info};
 use zerocopy::{IntoBytes, TryFromBytes, TryReadError};
 
 use crate::drone_connection::{
-    DroneCommunicationError, DroneConnection,
+    DroneCommunicationError, DroneCommunicationResult, DroneConnection, LogFetchResult,
     serial_connection::{SerialConnection, SerialError},
 };
 
@@ -232,5 +232,34 @@ impl DroneConnection for SerialMspConnection {
         .await?;
 
         Ok(())
+    }
+
+    async fn query_log(&mut self) -> DroneCommunicationResult<LogFetchResult> {
+        let mut logs = Vec::new();
+
+        loop {
+            let response = self
+                .send_configurator_request(ConfiguratorMessage::QueryLog(Dummy::default()))
+                .await?;
+
+            match response {
+                ConfiguratorMessage::LogResponse(log) => {
+                    if log.is_empty() {
+                        break;
+                    }
+                    logs.push(log);
+                }
+                ConfiguratorMessage::LoggingDisabledResponse(_) => {
+                    return Ok(LogFetchResult::LoggingDisabled);
+                }
+                _ => {
+                    return Err(DroneCommunicationError::WrongMessage(
+                        "Drone sent wrong response type when querying for logs".into(),
+                    ));
+                }
+            }
+        }
+
+        Ok(LogFetchResult::Logs(logs))
     }
 }

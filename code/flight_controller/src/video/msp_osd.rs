@@ -3,10 +3,13 @@
 
 use crate::{
     hal::OptionalOutput,
-    msp::msp_displayport::{clear_display, draw_display, set_resolution, write_string_to_screen},
-    msp::protocol::{transmit_fc_variant_inav, transmit_status, transmit_sticks},
+    msp::{
+        msp_displayport::{clear_display, draw_display, set_resolution, write_string_to_screen},
+        protocol::{transmit_fc_variant_inav, transmit_status, transmit_sticks},
+    },
     navigation_utils::HeadingOffset,
     osd::char_map_hdzero_inav::OSDSymbol,
+    shared_state::SHARED_STATE,
 };
 use common::msp_protocol::displayport::HDZeroResolution;
 use embassy_executor::SendSpawner;
@@ -16,7 +19,7 @@ use crate::{
     gps::{GPSState, SpherePosition},
     hal::UartMaker,
     logging::info,
-    shared_state::{CommandState, SharedState},
+    shared_state::CommandState,
 };
 use embassy_stm32::{
     mode::Async,
@@ -180,7 +183,6 @@ fn duration_to_string(duration: &Duration) -> [u8; 5] {
 
 async fn draw_status_osd(
     tx: &mut UartTx<'static, Async>,
-    shared_state: &SharedState,
     command_state: &CommandState,
     gps_state: &GPSState,
     home_position: &Option<SpherePosition>,
@@ -189,8 +191,8 @@ async fn draw_status_osd(
     const LEFT_COLUMN: u8 = 0;
     const RIGHT_COLUMN: u8 = 44;
 
-    let battery_information = shared_state.get_battery_information();
-    let link_stats = shared_state.get_link_state();
+    let battery_information = SHARED_STATE.get_battery_information();
+    let link_stats = SHARED_STATE.get_link_state();
     let rssi = link_stats.best_rssi();
     let link_quality = link_stats.link_quality;
     let throttle_percentage = command_state.commands.throttle_percent();
@@ -302,11 +304,7 @@ fn is_vtx_power_on_requested(command_state: &CommandState) -> bool {
 }
 
 #[embassy_executor::task]
-async fn osd_refresh_task(
-    mut tx: UartTx<'static, Async>,
-    mut vtx_power_toggle: OptionalOutput,
-    shared_state: &'static SharedState,
-) {
+async fn osd_refresh_task(mut tx: UartTx<'static, Async>, mut vtx_power_toggle: OptionalOutput) {
     info!("OSD task start");
     let mut home: Option<SpherePosition> = None;
     let mut flight_start: Option<Instant> = None;
@@ -316,7 +314,7 @@ async fn osd_refresh_task(
     loop {
         Timer::after_millis(200).await;
 
-        let command_state = shared_state.command_snapshot();
+        let command_state = SHARED_STATE.command_snapshot();
         let armed = command_state.arming_tracker.is_armed();
 
         if armed {
@@ -332,7 +330,7 @@ async fn osd_refresh_task(
             .as_ref()
             .map(|flight_start| flight_end - *flight_start);
 
-        let gps_state = shared_state.get_gps_state();
+        let gps_state = SHARED_STATE.get_gps_state();
 
         if let Some(packet) = &gps_state.gps_packet {
             if packet.gps_data_displayable() && (!armed || home.is_none()) {
@@ -352,15 +350,7 @@ async fn osd_refresh_task(
         let _ = transmit_fc_variant_inav(&mut tx).await; // Pretend to be INAV - I like the character map
         let _ = transmit_sticks(&mut tx, &command_state).await;
         let _ = transmit_status(&mut tx, armed).await;
-        let _ = draw_status_osd(
-            &mut tx,
-            shared_state,
-            &command_state,
-            &gps_state,
-            &home,
-            flight_duration,
-        )
-        .await;
+        let _ = draw_status_osd(&mut tx, &command_state, &gps_state, &home, flight_duration).await;
     }
 }
 
@@ -368,9 +358,8 @@ pub fn init_msp_osd(
     msp_uart: impl UartMaker,
     vtx_power_toggle: OptionalOutput,
     spawner: &SendSpawner,
-    shared_state: &'static SharedState,
 ) {
     let (_, msp_tx) = make_msp_uart_pair(msp_uart);
 
-    spawner.must_spawn(osd_refresh_task(msp_tx, vtx_power_toggle, shared_state));
+    spawner.must_spawn(osd_refresh_task(msp_tx, vtx_power_toggle));
 }
