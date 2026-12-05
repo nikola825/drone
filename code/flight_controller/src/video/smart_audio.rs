@@ -1,8 +1,11 @@
 use core::mem::offset_of;
 
-use embassy_stm32::{mode::Async, usart::Uart};
+use embassy_stm32::{
+    mode::Async,
+    usart::{Uart, UartTx},
+};
 use embedded_io_async::Write;
-use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned};
+use zerocopy::{big_endian, Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned};
 
 #[derive(Clone, Copy, IntoBytes, TryFromBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(u8)]
@@ -65,7 +68,7 @@ impl SmartAudioPayload for GetSettingsMessage {
 #[repr(u8)]
 pub enum PitModeSetting {
     On = 0x01,
-    Off = 0x04
+    Off = 0x04,
 }
 
 impl SmartAudioPayload for PitModeSetting {
@@ -74,8 +77,52 @@ impl SmartAudioPayload for PitModeSetting {
     }
 }
 
+#[derive(Clone, Copy, IntoBytes, TryFromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct SetChannelMessage {
+    pub channel: u8,
+}
+
+impl SmartAudioPayload for SetChannelMessage {
+    fn get_command(&self) -> Command {
+        Command::SetChannel
+    }
+}
+
+#[derive(Clone, Copy, IntoBytes, TryFromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct SetFrequencyMessage {
+    pub frequency: big_endian::U16,
+}
+
+impl SmartAudioPayload for SetFrequencyMessage {
+    fn get_command(&self) -> Command {
+        Command::SetFrequency
+    }
+}
+
+#[derive(Clone, Copy, IntoBytes, TryFromBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct SetPowerMessage {
+    power: u8,
+}
+
+impl SmartAudioPayload for SetPowerMessage {
+    fn get_command(&self) -> Command {
+        Command::SetPower
+    }
+}
+
+impl SetPowerMessage {
+    pub fn new(power: u8) -> Self {
+        Self {
+            power: (power | 0x80),
+        }
+    }
+}
+
 pub async fn send_message<Message: SmartAudioPayload>(
-    uart: &mut Uart<'static, Async>,
+    uart: &mut UartTx<'static, Async>,
     message: Message,
 ) {
     let message = SmartAudioMessage::from(message);

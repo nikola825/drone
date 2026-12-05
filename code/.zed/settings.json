@@ -10,8 +10,8 @@
         "cargo": {
           "allTargets": false,
           //"target": "wasm32-unknown-unknown"
-          "target": "x86_64-unknown-linux-gnu"
-          //"target": "thumbv7em-none-eabihf"
+          //"target": "x86_64-unknown-linux-gnu"
+          "target": "thumbv7em-none-eabihf"
         },
       }
     }

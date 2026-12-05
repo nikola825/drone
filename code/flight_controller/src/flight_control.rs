@@ -19,9 +19,9 @@ use crate::{
     mixer::MotorMix,
     motors::{disarm, drive_motors, MotorInputs, MotorsContext},
     msp::usb_communication::start_usb_communication,
-    video::init_osd,
     pid::{do_pid_iteration, PidContext},
     shared_state::SHARED_STATE,
+    video::init_video,
 };
 
 struct FlightContext {
@@ -85,7 +85,7 @@ pub async fn flight_main(
 
     if let Some(msp_uart) = hardware.msp_uart {
         hardware.vtx_power_toggle.set_high();
-        init_osd(msp_uart, hardware.vtx_power_toggle, &spawner_low);
+        init_video(msp_uart, hardware.vtx_power_toggle, &spawner_low);
     }
 
     leds.blue_on();
@@ -223,7 +223,10 @@ async fn flight_loop(
             last_print = t1;
             debug_log!(
                 "TICK {} {} {} {}",
-                total_duration, inner_duration, min_measured_period, max_measured_period,
+                total_duration,
+                inner_duration,
+                min_measured_period,
+                max_measured_period,
             );
             SHARED_STATE.publish_status(FcStatus {
                 inner_duration: inner_duration.into(),

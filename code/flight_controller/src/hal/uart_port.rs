@@ -36,6 +36,7 @@ pub trait UartMaker {
         rx_pullup: bool,
     ) -> (UartRx<'static, Async>, UartTx<'static, Async>);
 
+    #[allow(dead_code)]
     fn make_half_duplex_on_rx(
         self,
         baudrate: u32,
@@ -116,7 +117,7 @@ impl<
             self.tx_dma,
             self.rx_dma,
             uart_config,
-            embassy_stm32::usart::HalfDuplexReadback::Readback,
+            embassy_stm32::usart::HalfDuplexReadback::NoReadback,
         )
         .unwrap();
 
@@ -141,20 +142,20 @@ pub struct UnimplementedUartMaker {
 impl UartMaker for UnimplementedUartMaker {
     fn make_uart(
         self,
-        _: u32,
-        _: Parity,
-        _: StopBits,
-        _: bool,
+        _baudrate: u32,
+        _parity: Parity,
+        _stop_bits: StopBits,
+        _rx_pullup: bool,
     ) -> (UartRx<'static, Async>, UartTx<'static, Async>) {
         unimplemented!("make_uart call made on UnimplementedUartMaker");
     }
 
     fn make_half_duplex_on_rx(
         self,
-        baudrate: u32,
-        parity: Parity,
-        stop_bits: StopBits,
-        rx_pullup: bool,
+        _baudrate: u32,
+        _parity: Parity,
+        _stop_bits: StopBits,
+        _rx_pullup: bool,
     ) -> (UartRx<'static, Async>, UartTx<'static, Async>) {
         unimplemented!("make_half_duplex_on_rx call made on UnimplementedUartMaker");
     }

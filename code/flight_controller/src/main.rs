@@ -18,8 +18,8 @@ mod dshot;
 mod expo_rates;
 mod flight_control;
 
-mod debug_logging;
 mod configurator;
+mod debug_logging;
 mod esc;
 mod filtering;
 mod four_way;
@@ -33,11 +33,11 @@ mod model;
 mod motors;
 mod msp;
 mod navigation_utils;
-mod video;
 mod pid;
 mod shared_state;
 mod static_buffer;
 mod stored_config;
+mod video;
 
 #[entry]
 fn main() -> ! {

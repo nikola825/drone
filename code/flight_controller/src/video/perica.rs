@@ -2,17 +2,25 @@
 #![forbid(clippy::indexing_slicing)]
 
 use crate::{
+    debug_log,
     hal::OptionalOutput,
     msp::{
         msp_displayport::{clear_display, draw_display, set_resolution, write_string_to_screen},
         protocol::{transmit_fc_variant_inav, transmit_status, transmit_sticks},
     },
     navigation_utils::HeadingOffset,
-    osd::char_map_hdzero_inav::OSDSymbol,
     shared_state::SHARED_STATE,
+    video::{
+        char_map_hdzero_inav::OSDSymbol,
+        smart_audio::{
+            self, Command::SetChannel, PitModeSetting, SetChannelMessage, SetFrequencyMessage,
+            SetPowerMessage,
+        },
+    },
 };
 use common::msp_protocol::displayport::HDZeroResolution;
 use embassy_executor::SendSpawner;
+use embedded_io_async::Write;
 use num_traits::float::FloatCore;
 
 use crate::{
@@ -93,7 +101,8 @@ async fn add_string_to_column<const STRING_LEN: usize>(
 fn make_msp_uart_pair(
     uart_getter: impl UartMaker,
 ) -> (UartRx<'static, Async>, UartTx<'static, Async>) {
-    let (rx, tx) = uart_getter.make_uart(115200, Parity::ParityNone, StopBits::STOP1, false);
+    let (rx, tx) =
+        uart_getter.make_half_duplex_on_rx(4800, Parity::ParityNone, StopBits::STOP2, false);
 
     (rx, tx)
 }
@@ -304,53 +313,89 @@ fn is_vtx_power_on_requested(command_state: &CommandState) -> bool {
 }
 
 #[embassy_executor::task]
-async fn osd_refresh_task(mut tx: UartTx<'static, Async>, mut vtx_power_toggle: OptionalOutput) {
-    info!("OSD task start");
-    let mut home: Option<SpherePosition> = None;
-    let mut flight_start: Option<Instant> = None;
-    let mut flight_end = Instant::now();
-    let mut was_armed = false;
-
+async fn osd_refresh_task(
+    mut tx: UartTx<'static, Async>,
+    mut rx: UartRx<'static, Async>,
+    mut vtx_power_toggle: OptionalOutput,
+) {
+    Timer::after_secs(5).await;
+    debug_log!("OSD task start");
     loop {
-        Timer::after_millis(200).await;
+        const REPEATS: usize = 2;
+        let commands = SHARED_STATE.command_snapshot();
 
-        let command_state = SHARED_STATE.command_snapshot();
-        let armed = command_state.arming_tracker.is_armed();
+        let target_pit;
+        let target_power;
+        let target_channel;
 
-        if armed {
-            flight_end = Instant::now();
-            if !was_armed {
-                flight_start = Some(flight_end);
+        if commands.arming_tracker.is_armed() {
+            target_pit = PitModeSetting::Off;
+            target_power = SetPowerMessage::new(0x1d);
+            target_channel = SetChannelMessage{channel: 0};
+        }
+        else {
+            target_pit = PitModeSetting::On;
+            target_power = SetPowerMessage::new(0x0e);
+            target_channel = SetChannelMessage{channel: 1};
+        }
+
+
+        for _ in 0..REPEATS {
+            Timer::after_millis(200).await;
+            smart_audio::send_message(&mut tx, target_pit).await;
+        }
+        for _ in 0..REPEATS {
+            Timer::after_millis(200).await;
+            smart_audio::send_message(&mut tx, target_power).await;
+        }
+        for _ in 0..REPEATS {
+            Timer::after_millis(200).await;
+            smart_audio::send_message(&mut tx, target_channel).await;
+        }
+        /*Timer::after_millis(200).await;
+        debug_log!("OSD TICK3");
+        */
+        /*
+        debug_log!("Writing get settings");
+        let res = tx.write_all(&[0xaa, 0x55, 0x03, 0x00, 0x9f]).await;
+        if res.is_ok() {
+            debug_log!("Write ok");
+
+            let mut header = [0; 4];
+            let readres = rx.read(&mut header).await;
+            if readres.is_ok() {
+                debug_log!("Header ok {:x?}", header);
             }
-        }
-
-        was_armed = armed;
-
-        let flight_duration = flight_start
-            .as_ref()
-            .map(|flight_start| flight_end - *flight_start);
-
-        let gps_state = SHARED_STATE.get_gps_state();
-
-        if let Some(packet) = &gps_state.gps_packet {
-            if packet.gps_data_displayable() && (!armed || home.is_none()) {
-                home = Some(packet.position.clone());
+            else if let Err(e) = readres{
+                debug_log!("Header not ok {:?}", e);
             }
-        }
 
-        if armed {
-            vtx_power_toggle.set_high();
-        } else if is_vtx_power_off_requested(&command_state) {
-            vtx_power_toggle.set_low();
-        } else if is_vtx_power_on_requested(&command_state) {
-            vtx_power_toggle.set_high();
-        }
+            if header[0] == 0xaa && header[1] == 0x55 {
+                let len = header[3];
+                let mut remainder = [0; 32];
+                let rr = rx.read(&mut remainder[..((len+1) as usize)]).await;
+                if rr.is_ok() {
+                    debug_log!("Remainder read ok {:x?}", remainder);
 
-        let _ = set_resolution(&mut tx, HDZeroResolution::HD_5018).await;
-        let _ = transmit_fc_variant_inav(&mut tx).await; // Pretend to be INAV - I like the character map
-        let _ = transmit_sticks(&mut tx, &command_state).await;
-        let _ = transmit_status(&mut tx, armed).await;
-        let _ = draw_status_osd(&mut tx, &command_state, &gps_state, &home, flight_duration).await;
+                    let mut header = [0; 4];
+                    let readres = rx.read(&mut header).await;
+                    if readres.is_ok() {
+                        debug_log!("Header2 ok {:x?}", header);
+                        if header[0] == 0xaa && header[1] == 0x55 {
+                            let len = header[3];
+                            let mut remainder = [0; 32];
+                            let rr = rx.read(&mut remainder[..((len) as usize)]).await;
+                            if rr.is_ok() {
+                                debug_log!("Remainder2 read ok {:x?}", remainder);
+                            }
+                        }
+                    }
+                }
+                else if let Err(rr) = rr{
+                    debug_log!("Remainder fail {:?}", rr);
+                }
+            }
+        }*/
     }
 }
 
@@ -359,7 +404,7 @@ pub fn init_msp_osd(
     vtx_power_toggle: OptionalOutput,
     spawner: &SendSpawner,
 ) {
-    let (_, msp_tx) = make_msp_uart_pair(msp_uart);
+    let (msp_rx, msp_tx) = make_msp_uart_pair(msp_uart);
 
-    spawner.must_spawn(osd_refresh_task(msp_tx, vtx_power_toggle));
+    spawner.must_spawn(osd_refresh_task(msp_tx, msp_rx, vtx_power_toggle));
 }

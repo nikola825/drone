@@ -80,7 +80,7 @@ impl SharedStateImpl {
             use crate::make_static_buffer;
             let logging_buffer_raw = make_static_buffer!(512);
             let mut logging_buffer = self.logging_buffer.lock().await;
-            *logging_buffer = Some(LoggingBuffer::new(*logging_buffer_raw));
+            *logging_buffer = Some(LoggingBuffer::new(logging_buffer_raw));
         }
     }
 
@@ -215,19 +215,4 @@ impl SharedStateImpl {
 
         logging_state.as_mut().unwrap().take_log()
     }
-}
-
-#[cfg(feature = "debug-logging")]
-#[macro_export]
-macro_rules! debug_log {
-    ($($arg:tt)*) => {{
-        use $crate::shared_state::SHARED_STATE;
-        SHARED_STATE.write_log_fmt(format_args!($($arg)*)).await;
-    }};
-}
-
-#[cfg(not(feature = "debug-logging"))]
-#[macro_export]
-macro_rules! debug_log {
-    ($($arg:tt)*) => {};
 }
