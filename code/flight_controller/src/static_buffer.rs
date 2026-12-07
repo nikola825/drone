@@ -1,6 +1,6 @@
 #[macro_export]
 macro_rules! make_static_buffer {
-    ($size: literal) => {{
+    ($size: expr) => {{
         use static_cell::StaticCell;
 
         #[allow(non_upper_case_globals)]

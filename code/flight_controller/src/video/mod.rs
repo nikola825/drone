@@ -1,28 +1,58 @@
-// We do a lot of byte array manipulation here. Forbid indexing on things of uknown size
-#![forbid(clippy::indexing_slicing)]
-
-use crate::{
-    hal::OptionalOutput,
-    msp::msp_displayport::{clear_display, draw_display, set_resolution, write_string_to_screen},
-    msp::protocol::{transmit_fc_variant_inav, transmit_status, transmit_sticks},
-    navigation_utils::HeadingOffset,
-    osd::char_map_hdzero_inav::OSDSymbol,
-};
-use common::msp_protocol::displayport::HDZeroResolution;
+use common::shared_objects::StoredConfig;
 use embassy_executor::SendSpawner;
+
+#[cfg(feature = "msp-video")]
+mod msp_video_driver;
+#[cfg(feature = "msp-video")]
+use msp_video_driver::{MspVideoDriver as VideoDriverImpl, OSDSymbol};
+
+#[cfg(feature = "analog-video")]
+mod analog_video_driver;
+#[cfg(feature = "analog-video")]
+use analog_video_driver::{AnalogVideoDriver as VideoDriverImpl, OSDSymbol};
+
 use num_traits::float::FloatCore;
 
-use crate::{
-    gps::{GPSState, SpherePosition},
-    hal::UartMaker,
-    logging::info,
-    shared_state::{CommandState, SharedState},
-};
-use embassy_stm32::{
-    mode::Async,
-    usart::{Parity, StopBits, UartRx, UartTx},
-};
+#[allow(dead_code)]
+#[derive(Debug)]
+enum VideoDriverError {
+    UartError(embassy_stm32::usart::Error),
+}
+
+impl From<embassy_stm32::usart::Error> for VideoDriverError {
+    fn from(value: embassy_stm32::usart::Error) -> Self {
+        Self::UartError(value)
+    }
+}
+
+type VideoDriverResult = Result<(), VideoDriverError>;
+
+trait VideoDriver {
+    fn new(uart: impl UartMaker, config: &StoredConfig) -> Self;
+    async fn first_time_init(&mut self) -> VideoDriverResult;
+    async fn begin_cycle(&mut self, command_state: &CommandState, armed: bool)
+        -> VideoDriverResult;
+    async fn begin_display_write(&mut self) -> VideoDriverResult;
+    fn top_left_character_coordinates() -> (u8, u8);
+    fn bottom_right_character_coordinates() -> (u8, u8);
+    async fn write_string_to_coordinates<const STRING_LEN: usize>(
+        &mut self,
+        row: u8,
+        col: u8,
+        string: [u8; STRING_LEN],
+    ) -> VideoDriverResult;
+    async fn end_display_write(&mut self) -> VideoDriverResult;
+}
+
 use embassy_time::{Duration, Instant, Timer};
+
+use crate::{
+    debug_log,
+    gps::{GPSState, SpherePosition},
+    hal::{OptionalOutput, UartMaker},
+    navigation_utils::HeadingOffset,
+    shared_state::{CommandState, SHARED_STATE},
+};
 
 pub trait IntegerStringPrinting {
     fn print_integer_value(&mut self, value: impl Into<u16>);
@@ -77,22 +107,16 @@ impl ColumnPositionTracker {
 }
 
 async fn add_string_to_column<const STRING_LEN: usize>(
-    tx: &mut UartTx<'static, Async>,
+    driver: &mut VideoDriverImpl,
     position_tracker: &mut ColumnPositionTracker,
     data: [u8; STRING_LEN],
-) -> Result<(), embassy_stm32::usart::Error> {
+) -> VideoDriverResult {
     let col = position_tracker.column;
     let row = position_tracker.get_next_row();
 
-    write_string_to_screen(tx, row, col, data).await
-}
+    driver.write_string_to_coordinates(row, col, data).await?;
 
-fn make_msp_uart_pair(
-    uart_getter: impl UartMaker,
-) -> (UartRx<'static, Async>, UartTx<'static, Async>) {
-    let (rx, tx) = uart_getter.make_uart(115200, Parity::ParityNone, StopBits::STOP1, false);
-
-    (rx, tx)
+    Ok(())
 }
 
 fn float_to_byte_string(
@@ -179,25 +203,24 @@ fn duration_to_string(duration: &Duration) -> [u8; 5] {
 }
 
 async fn draw_status_osd(
-    tx: &mut UartTx<'static, Async>,
-    shared_state: &SharedState,
+    controller: &mut VideoDriverImpl,
     command_state: &CommandState,
     gps_state: &GPSState,
     home_position: &Option<SpherePosition>,
     flight_duration: Option<Duration>,
-) -> Result<(), embassy_stm32::usart::Error> {
-    const LEFT_COLUMN: u8 = 0;
-    const RIGHT_COLUMN: u8 = 44;
-
-    let battery_information = shared_state.get_battery_information();
-    let link_stats = shared_state.get_link_state();
+) -> VideoDriverResult {
+    let battery_information = SHARED_STATE.get_battery_information();
+    let link_stats = SHARED_STATE.get_link_state();
     let rssi = link_stats.best_rssi();
     let link_quality = link_stats.link_quality;
     let throttle_percentage = command_state.commands.throttle_percent();
     let arming_message = command_state.arming_tracker.arming_message();
 
-    let mut left_column = ColumnPositionTracker::new(LEFT_COLUMN, 2);
-    let mut right_column = ColumnPositionTracker::new(RIGHT_COLUMN, 2);
+    let (top_left_x, top_left_y) = VideoDriverImpl::top_left_character_coordinates();
+    let (bottom_right_x, _) = VideoDriverImpl::bottom_right_character_coordinates();
+
+    let mut left_column = ColumnPositionTracker::new(top_left_x, top_left_y);
+    let mut right_column = ColumnPositionTracker::new(bottom_right_x - 6, top_left_y);
 
     let bat_string = float_to_byte_string(
         battery_information.get_total_voltage(),
@@ -218,13 +241,13 @@ async fn draw_status_osd(
         OSDSymbol::Percent,
     );
 
-    clear_display(tx).await?;
-    add_string_to_column(tx, &mut left_column, bat_string).await?;
-    add_string_to_column(tx, &mut left_column, cell_string).await?;
-    add_string_to_column(tx, &mut left_column, throttle_string).await?;
+    controller.begin_display_write().await?;
+    add_string_to_column(controller, &mut left_column, bat_string).await?;
+    add_string_to_column(controller, &mut left_column, cell_string).await?;
+    add_string_to_column(controller, &mut left_column, throttle_string).await?;
 
-    add_string_to_column(tx, &mut right_column, link_quality_string).await?;
-    add_string_to_column(tx, &mut right_column, rssi_string).await?;
+    add_string_to_column(controller, &mut right_column, link_quality_string).await?;
+    add_string_to_column(controller, &mut right_column, rssi_string).await?;
 
     if let Some(packet) = &gps_state.gps_packet {
         let sat_string = uint8_to_byte_string(
@@ -233,7 +256,7 @@ async fn draw_status_osd(
             OSDSymbol::Blank,
         );
 
-        add_string_to_column(tx, &mut right_column, sat_string).await?;
+        add_string_to_column(controller, &mut right_column, sat_string).await?;
 
         if packet.gps_data_displayable() {
             let speed_string = uint16_to_byte_string(
@@ -248,9 +271,9 @@ async fn draw_status_osd(
             let heading_string =
                 uint16_to_byte_string(packet.motion_heading.as_degrees_0_360(), OSDSymbol::Heading);
 
-            add_string_to_column(tx, &mut left_column, speed_string).await?;
-            add_string_to_column(tx, &mut left_column, altitude_string).await?;
-            add_string_to_column(tx, &mut right_column, heading_string).await?;
+            add_string_to_column(controller, &mut left_column, speed_string).await?;
+            add_string_to_column(controller, &mut left_column, altitude_string).await?;
+            add_string_to_column(controller, &mut right_column, heading_string).await?;
 
             if let Some(home) = home_position {
                 let home_heading = packet.position.heading_to(home);
@@ -260,26 +283,29 @@ async fn draw_status_osd(
                 let home_heading_offset = packet.motion_heading.offset_to(&home_heading);
                 let home_heading_offset_string =
                     heading_offset_to_string(home_heading_offset, OSDSymbol::Home);
-                add_string_to_column(tx, &mut right_column, home_heading_offset_string).await?;
+                add_string_to_column(controller, &mut right_column, home_heading_offset_string)
+                    .await?;
 
                 let home_distance_string =
                     uint16_to_byte_string(home_distance_meters, OSDSymbol::DistanceMeters);
-                add_string_to_column(tx, &mut right_column, home_distance_string).await?;
+                add_string_to_column(controller, &mut right_column, home_distance_string).await?;
             }
         }
     }
 
-    add_string_to_column(tx, &mut right_column, *arming_message).await?;
+    add_string_to_column(controller, &mut right_column, *arming_message).await?;
 
     if let Some(flight_duration) = flight_duration {
         let duration_string = duration_to_string(&flight_duration);
-        add_string_to_column(tx, &mut right_column, duration_string).await?;
+        add_string_to_column(controller, &mut right_column, duration_string).await?;
     }
 
-    draw_display(tx).await
+    controller.end_display_write().await
 }
 
 fn is_vtx_power_off_requested(command_state: &CommandState) -> bool {
+    // Left stick: down-left
+    // Right stick: down-right
     const THRESHOLD_LOW: u16 = 1250;
     const THRESHOLD_HIGH: u16 = 1750;
 
@@ -291,6 +317,8 @@ fn is_vtx_power_off_requested(command_state: &CommandState) -> bool {
 }
 
 fn is_vtx_power_on_requested(command_state: &CommandState) -> bool {
+    // Left stick: up-left
+    // Right stick: up-right
     const THRESHOLD_LOW: u16 = 1250;
     const THRESHOLD_HIGH: u16 = 1750;
 
@@ -302,21 +330,18 @@ fn is_vtx_power_on_requested(command_state: &CommandState) -> bool {
 }
 
 #[embassy_executor::task]
-async fn osd_refresh_task(
-    mut tx: UartTx<'static, Async>,
-    mut vtx_power_toggle: OptionalOutput,
-    shared_state: &'static SharedState,
-) {
-    info!("OSD task start");
+async fn osd_refresh_task(mut controller: VideoDriverImpl, mut vtx_power_toggle: OptionalOutput) {
+    debug_log!("OSD task start");
     let mut home: Option<SpherePosition> = None;
     let mut flight_start: Option<Instant> = None;
     let mut flight_end = Instant::now();
     let mut was_armed = false;
+    let _ = controller.first_time_init().await;
 
     loop {
         Timer::after_millis(200).await;
 
-        let command_state = shared_state.command_snapshot();
+        let command_state = SHARED_STATE.command_snapshot();
         let armed = command_state.arming_tracker.is_armed();
 
         if armed {
@@ -332,7 +357,7 @@ async fn osd_refresh_task(
             .as_ref()
             .map(|flight_start| flight_end - *flight_start);
 
-        let gps_state = shared_state.get_gps_state();
+        let gps_state = SHARED_STATE.get_gps_state();
 
         if let Some(packet) = &gps_state.gps_packet {
             if packet.gps_data_displayable() && (!armed || home.is_none()) {
@@ -348,29 +373,39 @@ async fn osd_refresh_task(
             vtx_power_toggle.set_high();
         }
 
-        let _ = set_resolution(&mut tx, HDZeroResolution::HD_5018).await;
-        let _ = transmit_fc_variant_inav(&mut tx).await; // Pretend to be INAV - I like the character map
-        let _ = transmit_sticks(&mut tx, &command_state).await;
-        let _ = transmit_status(&mut tx, armed).await;
-        let _ = draw_status_osd(
-            &mut tx,
-            shared_state,
+        if let Err(error) = controller.begin_cycle(&command_state, armed).await {
+            debug_log!("Video begin cycle error {:?}", error);
+        } else if let Err(error) = draw_status_osd(
+            &mut controller,
             &command_state,
             &gps_state,
             &home,
             flight_duration,
         )
-        .await;
+        .await
+        {
+            debug_log!("Video draw osd cycle error {:?}", error);
+        }
     }
 }
 
-pub fn init_msp_osd(
+pub fn init_video(
     msp_uart: impl UartMaker,
     vtx_power_toggle: OptionalOutput,
+    config: &StoredConfig,
     spawner: &SendSpawner,
-    shared_state: &'static SharedState,
 ) {
-    let (_, msp_tx) = make_msp_uart_pair(msp_uart);
+    #[cfg(feature = "msp-video")]
+    {
+        let controller = VideoDriverImpl::new(msp_uart, config);
 
-    spawner.must_spawn(osd_refresh_task(msp_tx, vtx_power_toggle, shared_state));
+        spawner.must_spawn(osd_refresh_task(controller, vtx_power_toggle));
+    }
+
+    #[cfg(feature = "analog-video")]
+    {
+        let controller = VideoDriverImpl::new(msp_uart, config);
+
+        spawner.must_spawn(osd_refresh_task(controller, vtx_power_toggle));
+    }
 }

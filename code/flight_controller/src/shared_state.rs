@@ -1,9 +1,9 @@
-use core::ops::DerefMut;
-
 use common::{
     configurator_protocol::messages::{FcStatus, MotorDirectionSetting},
     shared_objects::StoredConfig,
 };
+#[cfg(feature = "debug-logging")]
+use common::{debug_logging::LoggingBuffer, shared_objects::DebugLog};
 use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex, mutex::Mutex, signal::Signal, watch::Watch,
 };
@@ -18,13 +18,24 @@ use crate::{
     stored_config::read_stored_config,
 };
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CommandState {
     pub arming_tracker: ArmingTracker,
     pub commands: CRSFChannels,
 }
 
-pub struct SharedState {
+impl CommandState {
+    pub const fn new() -> Self {
+        CommandState {
+            arming_tracker: ArmingTracker::new(),
+            commands: CRSFChannels::new(),
+        }
+    }
+}
+
+pub static SHARED_STATE: SharedStateImpl = SharedStateImpl::new();
+
+pub struct SharedStateImpl {
     channel_state: Watch<CriticalSectionRawMutex, CommandState, 0>,
     battery_state: Watch<CriticalSectionRawMutex, BatteryInformation, 0>,
     link_state: Watch<CriticalSectionRawMutex, CRSFFrameLinkStatistics, 0>,
@@ -32,26 +43,44 @@ pub struct SharedState {
     enter_four_way_mode_signal: Watch<CriticalSectionRawMutex, bool, 0>,
     enter_four_way_mode_response: Signal<CriticalSectionRawMutex, FourWayParameters>,
     fc_status: Signal<CriticalSectionRawMutex, FcStatus>,
-    config_store: Mutex<CriticalSectionRawMutex, ConfigStoreType>,
+    config_store: Mutex<CriticalSectionRawMutex, Option<ConfigStoreType>>,
     cached_config: Mutex<CriticalSectionRawMutex, Option<StoredConfig>>,
     enter_configurator_mode_signal: Signal<CriticalSectionRawMutex, ()>,
     motor_direction_signal: Signal<CriticalSectionRawMutex, MotorDirectionSetting>,
+
+    #[cfg(feature = "debug-logging")]
+    logging_buffer: Mutex<CriticalSectionRawMutex, Option<LoggingBuffer<'static>>>,
 }
 
-impl SharedState {
-    pub fn new(config_store: ConfigStoreType) -> Self {
-        SharedState {
-            channel_state: Watch::new_with(CommandState::default()),
-            battery_state: Watch::new_with(BatteryInformation::default()),
-            link_state: Watch::new_with(CRSFFrameLinkStatistics::default()),
-            gps_state: Watch::new_with(GPSState::default()),
+impl SharedStateImpl {
+    pub const fn new() -> Self {
+        SharedStateImpl {
+            channel_state: Watch::new_with(CommandState::new()),
+            battery_state: Watch::new_with(BatteryInformation::new()),
+            link_state: Watch::new_with(CRSFFrameLinkStatistics::new()),
+            gps_state: Watch::new_with(GPSState::new()),
             enter_four_way_mode_signal: Watch::new_with(false),
             enter_four_way_mode_response: Signal::new(),
             fc_status: Signal::new(),
-            config_store: Mutex::new(config_store),
+            config_store: Mutex::new(None),
             cached_config: Mutex::new(None),
             enter_configurator_mode_signal: Signal::new(),
             motor_direction_signal: Signal::new(),
+            #[cfg(feature = "debug-logging")]
+            logging_buffer: Mutex::new(None),
+        }
+    }
+
+    pub async fn init(&self, config_store: ConfigStoreType) {
+        let mut store = self.config_store.lock().await;
+        *store = Some(config_store);
+
+        #[cfg(feature = "debug-logging")]
+        {
+            use crate::make_static_buffer;
+            let logging_buffer_raw = make_static_buffer!(512);
+            let mut logging_buffer = self.logging_buffer.lock().await;
+            *logging_buffer = Some(LoggingBuffer::new(logging_buffer_raw));
         }
     }
 
@@ -135,7 +164,7 @@ impl SharedState {
         } else {
             let mut config_store = self.config_store.lock().await;
 
-            let read_config = read_stored_config(config_store.deref_mut()).await;
+            let read_config = read_stored_config(config_store.as_mut().unwrap()).await;
 
             if let Ok(config) = read_config {
                 *cached_config = Some(config.clone());
@@ -151,7 +180,7 @@ impl SharedState {
         let mut cached_config = self.cached_config.lock().await;
 
         let mut config_store = self.config_store.lock().await;
-        crate::stored_config::store_config(config_store.deref_mut(), config.clone()).await;
+        crate::stored_config::store_config(config_store.as_mut().unwrap(), config.clone()).await;
 
         *cached_config = None;
     }
@@ -170,5 +199,20 @@ impl SharedState {
 
     pub fn query_motor_direction_setting(&self) -> Option<MotorDirectionSetting> {
         self.motor_direction_signal.try_take()
+    }
+
+    #[cfg(feature = "debug-logging")]
+    #[allow(dead_code)]
+    pub async fn write_log_fmt(&self, args: core::fmt::Arguments<'_>) {
+        let mut logging_state = self.logging_buffer.lock().await;
+
+        logging_state.as_mut().unwrap().write_log_fmt(args);
+    }
+
+    #[cfg(feature = "debug-logging")]
+    pub async fn get_log(&self) -> Option<DebugLog> {
+        let mut logging_state = self.logging_buffer.lock().await;
+
+        logging_state.as_mut().unwrap().take_log()
     }
 }

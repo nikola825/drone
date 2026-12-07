@@ -69,6 +69,12 @@ impl App for Gui {
             .show_collapsible(ui, &mut left_expanded, |ui| self.side_bar(ui));
         self.left_bar_expanded = left_expanded;
 
+        let mut right_expanded = self.log_panel_expanded;
+        egui::Panel::right("right")
+            .resizable(true)
+            .show_collapsible(ui, &mut right_expanded, |ui| self.logging_panel(ui));
+        self.log_panel_expanded = right_expanded;
+
         egui::CentralPanel::default_margins().show(ui, |ui| self.main_view(ui));
         ui.ctx().request_repaint_after_secs(1f32);
     }
@@ -231,6 +237,37 @@ impl Gui {
         ui.horizontal_top(|ui| {
             self.port_picker.view(ui, &self.sender);
             ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                if ui.button("\u{f120}").on_hover_text("Open logs").clicked() {
+                    self.log_panel_expanded = true;
+                }
+            })
+        });
+    }
+
+    fn logging_panel(&mut self, ui: &mut egui::Ui) {
+        ui.take_available_space();
+        ui.vertical(|ui| {
+            ui.take_available_space();
+            egui::scroll_area::ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.take_available_space();
+                    let mut log_text: String = if self.state.connected {
+                        if self.state.log_history.is_empty() {
+                            "No logs received yet".into()
+                        } else {
+                            self.state.log_history.clone()
+                        }
+                    } else {
+                        "Logs will appear here once connected".into()
+                    };
+                    ui.add(
+                        egui::TextEdit::multiline(&mut log_text)
+                            .interactive(false)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
         });
     }
 }

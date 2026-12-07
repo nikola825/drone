@@ -2,7 +2,7 @@ use std::fmt::Debug;
 
 use common::{
     configurator_protocol::messages::{BatteryResponse, FcStatus},
-    shared_objects::{MotorDirection, StoredConfig},
+    shared_objects::{DebugLog, MotorDirection, StoredConfig},
 };
 
 mod mock;
@@ -23,7 +23,20 @@ pub enum DroneCommunicationError {
     WrongMessage(String),
 }
 
+impl std::fmt::Display for DroneCommunicationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self)
+    }
+}
+
+impl std::error::Error for DroneCommunicationError {}
+
 pub type DroneCommunicationResult<ResultType> = Result<ResultType, DroneCommunicationError>;
+
+pub enum LogFetchResult {
+    Logs(Vec<DebugLog>),
+    LoggingDisabled,
+}
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
@@ -49,4 +62,6 @@ pub trait DroneConnection: Send + Debug {
         motor_index: u8,
         direction: MotorDirection,
     ) -> DroneCommunicationResult<()>;
+
+    async fn query_log(&mut self) -> DroneCommunicationResult<LogFetchResult>;
 }

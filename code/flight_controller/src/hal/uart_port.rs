@@ -35,6 +35,15 @@ pub trait UartMaker {
         stop_bits: StopBits,
         rx_pullup: bool,
     ) -> (UartRx<'static, Async>, UartTx<'static, Async>);
+
+    #[allow(dead_code)]
+    fn make_half_duplex_on_rx(
+        self,
+        baudrate: u32,
+        parity: Parity,
+        stop_bits: StopBits,
+        rx_pullup: bool,
+    ) -> (UartRx<'static, Async>, UartTx<'static, Async>);
 }
 
 impl<
@@ -85,6 +94,43 @@ impl<
 
         (rx, tx)
     }
+
+    fn make_half_duplex_on_rx(
+        self,
+        baudrate: u32,
+        parity: Parity,
+        stop_bits: StopBits,
+        rx_pullup: bool,
+    ) -> (UartRx<'static, Async>, UartTx<'static, Async>) {
+        let mut uart_config = embassy_stm32::usart::Config::default();
+        uart_config.baudrate = baudrate;
+        uart_config.parity = parity;
+        uart_config.stop_bits = stop_bits;
+
+        let rx_gpio = get_pin_gpio(&self.rx_pin);
+        let rx_pin_number = self.rx_pin.pin();
+
+        let uart = Uart::new_half_duplex_on_rx(
+            self.peripheral,
+            self.rx_pin,
+            self.irqs,
+            self.tx_dma,
+            self.rx_dma,
+            uart_config,
+            embassy_stm32::usart::HalfDuplexReadback::NoReadback,
+        )
+        .unwrap();
+
+        if rx_pullup {
+            rx_gpio
+                .pupdr()
+                .modify(|w| w.set_pupdr(rx_pin_number as usize, Pupdr::PULL_UP));
+        }
+
+        let (tx, rx) = uart.split();
+
+        (rx, tx)
+    }
 }
 
 // To be used only as None type for Option<UartMaker>
@@ -96,11 +142,21 @@ pub struct UnimplementedUartMaker {
 impl UartMaker for UnimplementedUartMaker {
     fn make_uart(
         self,
-        _: u32,
-        _: Parity,
-        _: StopBits,
-        _: bool,
+        _baudrate: u32,
+        _parity: Parity,
+        _stop_bits: StopBits,
+        _rx_pullup: bool,
     ) -> (UartRx<'static, Async>, UartTx<'static, Async>) {
         unimplemented!("make_uart call made on UnimplementedUartMaker");
+    }
+
+    fn make_half_duplex_on_rx(
+        self,
+        _baudrate: u32,
+        _parity: Parity,
+        _stop_bits: StopBits,
+        _rx_pullup: bool,
+    ) -> (UartRx<'static, Async>, UartTx<'static, Async>) {
+        unimplemented!("make_half_duplex_on_rx call made on UnimplementedUartMaker");
     }
 }
