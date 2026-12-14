@@ -1,21 +1,25 @@
 use std::{
+    str::FromStr,
     sync::{Arc, Mutex, mpsc::Sender},
     time::Duration,
 };
 
-use common::shared_objects::{MotorDirection, MotorPosition, StoredConfig};
+use common::shared_objects::{MotorDirection, MotorPosition, StoredConfig, VtxChannel};
 use eframe::CreationContext;
 use egui::TextStyle;
 use log::info;
 
 use crate::{
     drone_connection::{
-        DroneCommunicationError, DroneConnection, MockDroneConnection, SerialMspConnection,
+        DroneCommunicationError, DroneConnection, LogFetchResult, MockDroneConnection,
+        SerialMspConnection,
         serial_connection::{SerialError, SerialPort},
     },
     gui::{
-        AvailablePort, CachedConfig, ConnectionOwnership, ConnectionState, ExecuteOnGuiCallback,
-        Gui, Message, MotorSettings, SerialPortPicker, SharedState,
+        AvailablePort, CachedConfig, ConfigView, ConnectionOwnership, ConnectionState,
+        ExecuteOnGuiCallback, Gui,
+        Message::{self},
+        SerialPortPicker, SharedState,
     },
     time_wrapper::now,
 };
@@ -26,7 +30,7 @@ impl Gui {
         let (sender, receiver) = std::sync::mpsc::channel();
         Gui {
             connection: Arc::new(Mutex::new(ConnectionState::Disconnected)),
-            motor_settings: MotorSettings::default(),
+            config_view: ConfigView::default(),
             port_picker: SerialPortPicker::default(),
             state: SharedState::default(),
             sender,
@@ -36,6 +40,7 @@ impl Gui {
             loading_screen: false,
             left_bar_expanded: true,
             bottom_bar_expanded: true,
+            log_panel_expanded: false,
         }
     }
 
@@ -95,22 +100,33 @@ impl Gui {
                 self.motor_direction_chosen(motor, direction)?
             }
             Message::YawOffsetchanged(offset_string) => {
-                self.motor_settings.update_yaw(offset_string);
-                self.try_apply_ypr_strings();
+                self.config_view.update_yaw(offset_string);
+                self.try_apply_string_settings();
             }
             Message::PitchOffsetChanged(offset_string) => {
-                self.motor_settings.update_pitch(offset_string);
-                self.try_apply_ypr_strings();
+                self.config_view.update_pitch(offset_string);
+                self.try_apply_string_settings();
             }
             Message::RollOffsetChanged(offset_string) => {
-                self.motor_settings.update_roll(offset_string);
-                self.try_apply_ypr_strings();
+                self.config_view.update_roll(offset_string);
+                self.try_apply_string_settings();
             }
             Message::SaveConfig => self.save_config()?,
             Message::ExecuteOnGui(mesage) => {
                 self.loading_screen = false;
                 let callback = mesage.callback;
                 callback(self)?;
+            }
+            Message::VtxChannelChanged(channel) => {
+                self.vtx_channel_chosen(channel);
+            }
+            Message::VtxStartPowerChanged(start_power) => {
+                self.config_view.update_vtx_start_power(start_power);
+                self.try_apply_string_settings();
+            }
+            Message::VtxMaxPowerChanged(max_power) => {
+                self.config_view.update_vtx_armed_power(max_power);
+                self.try_apply_string_settings();
             }
         }
 
@@ -241,10 +257,21 @@ impl Gui {
     }
 
     fn refresh_status(&mut self) -> Result<(), DroneCommunicationError> {
+        let vtx_needs_refresh = self
+            .state
+            .analog_vtx_state
+            .communication_status
+            .might_change();
         self.take_connection(|mut connection, sender| {
             spawn_async(async move {
                 let battery_status = connection.query_battery().await;
                 let status = connection.query_status().await;
+                let logs_result = connection.query_log().await;
+                let vtx_data = if vtx_needs_refresh {
+                    Some(connection.query_analog_vtx().await)
+                } else {
+                    None
+                };
 
                 Self::execute_on_gui(
                     &sender,
@@ -260,6 +287,24 @@ impl Gui {
                         } else {
                             gui.state.last_fc_status
                         };
+
+                        let logs = logs_result?;
+                        match logs {
+                            LogFetchResult::Logs(logs) => {
+                                for log in logs {
+                                    gui.state.log_history += log.as_str();
+                                }
+                            }
+                            LogFetchResult::LoggingDisabled => {
+                                gui.state.log_history =
+                                    "Flight controller built with logging disabled".into();
+                            }
+                        };
+
+                        if let Some(vtx_data) = vtx_data {
+                            let vtx_data = vtx_data?;
+                            gui.state.analog_vtx_state = vtx_data;
+                        }
                         Ok(())
                     }),
                 );
@@ -318,7 +363,7 @@ impl Gui {
                     &sender,
                     Box::new(move |gui| {
                         let config = config?;
-                        gui.motor_settings.new_config(&config);
+                        gui.config_view.new_config(&config);
                         gui.state.config = config.into();
                         gui.state.motor_count = motor_count?;
 
@@ -371,26 +416,32 @@ impl Gui {
         Ok(())
     }
 
-    fn try_apply_ypr_strings(&mut self) {
-        if let Ok((yaw, pitch, roll)) = self.motor_settings.try_parse_ypr_offsets() {
-            self.state.config.mutate_if_loaded(|config, _| {
-                config.yaw_offset = yaw.into();
-                config.pitch_offset = pitch.into();
-                config.roll_offset = roll.into();
+    fn vtx_channel_chosen(&mut self, channel: VtxChannel) {
+        self.state.config.mutate_if_loaded(|config, _| {
+            config.analog_channel = channel;
+        });
+    }
+
+    fn try_apply_string_settings(&mut self) {
+        self.state
+            .config
+            .mutate_if_loaded(|config, validation_error| {
+                let result = self.config_view.try_apply(config);
+                if let Err(error) = result {
+                    *validation_error = Some(error);
+                } else {
+                    *validation_error = None;
+                }
             });
-        }
     }
 
     fn save_config(&mut self) -> Result<(), DroneCommunicationError> {
         if let Some(config) = self.state.config.inner.as_ref() {
             let mut config_to_store = config.current_config.clone();
 
-            let ypr_offsets = self.motor_settings.try_parse_ypr_offsets();
+            let result = self.config_view.try_apply(&mut config_to_store);
 
-            if let Ok((yaw_offset, pitch_offset, roll_offset)) = ypr_offsets {
-                config_to_store.yaw_offset = yaw_offset.into();
-                config_to_store.pitch_offset = pitch_offset.into();
-                config_to_store.roll_offset = roll_offset.into();
+            if result.is_ok() {
                 self.take_connection(|mut connection, sender| {
                     spawn_async(async move {
                         let result = connection.save_config(config_to_store).await;
@@ -403,7 +454,7 @@ impl Gui {
                         );
                     });
                 });
-            } else if let Err(error) = ypr_offsets {
+            } else if let Err(error) = result {
                 self.show_message(error);
             }
         }
@@ -412,11 +463,15 @@ impl Gui {
     }
 }
 
-impl MotorSettings {
+impl ConfigView {
     fn new_config(&mut self, config: &StoredConfig) {
-        self.yaw_offset_string = format!("{}", config.yaw_offset);
-        self.pitch_offset_string = format!("{}", config.pitch_offset);
-        self.roll_offset_string = format!("{}", config.roll_offset);
+        *self = Self {
+            yaw_offset_string: format!("{}", config.yaw_offset),
+            pitch_offset_string: format!("{}", config.pitch_offset),
+            roll_offset_string: format!("{}", config.roll_offset),
+            vtx_start_power: format!("{}", config.analog_vtx_start_power_dbm),
+            vtx_armed_power: format!("{}", config.analog_vtx_armed_power_dbm),
+        }
     }
 
     fn update_yaw(&mut self, yaw: String) {
@@ -431,29 +486,44 @@ impl MotorSettings {
         self.roll_offset_string = yaw;
     }
 
-    fn try_parse_ypr_offsets(&self) -> Result<(f32, f32, f32), &'static str> {
-        let yaw_offset = match self.yaw_offset_string.parse::<f32>() {
-            Ok(yaw) => yaw,
-            Err(_) => {
-                return Err("Yaw offset is not a valid float");
-            }
-        };
+    fn update_vtx_start_power(&mut self, start_power: String) {
+        self.vtx_start_power = start_power;
+    }
 
-        let pitch_offset = match self.pitch_offset_string.parse::<f32>() {
-            Ok(yaw) => yaw,
-            Err(_) => {
-                return Err("Pitch offset is not a valid float");
-            }
-        };
+    fn update_vtx_armed_power(&mut self, armed_power: String) {
+        self.vtx_armed_power = armed_power;
+    }
 
-        let roll_offset = match self.roll_offset_string.parse::<f32>() {
-            Ok(yaw) => yaw,
-            Err(_) => {
-                return Err("Roll offset is not a valid float");
-            }
-        };
+    fn try_parse<P: FromStr>(input: &str, error_message: &'static str) -> Result<P, &'static str> {
+        match input.parse::<P>() {
+            Ok(result) => Ok(result),
+            Err(_) => Err(error_message),
+        }
+    }
 
-        Ok((yaw_offset, pitch_offset, roll_offset))
+    fn try_apply(&self, config: &mut StoredConfig) -> Result<(), &'static str> {
+        config.yaw_offset =
+            Self::try_parse::<f32>(&self.yaw_offset_string, "Yaw offset is not a valid float")?
+                .into();
+        config.pitch_offset = Self::try_parse::<f32>(
+            &self.pitch_offset_string,
+            "Pitch offset is not a valid float",
+        )?
+        .into();
+        config.roll_offset =
+            Self::try_parse::<f32>(&self.roll_offset_string, "Roll offset is not a valid float")?
+                .into();
+
+        config.analog_vtx_start_power_dbm = Self::try_parse::<u8>(
+            &self.vtx_start_power,
+            "Vtx start power is not a valid number",
+        )?;
+        config.analog_vtx_armed_power_dbm = Self::try_parse::<u8>(
+            &self.vtx_armed_power,
+            "Vtx start power is not a valid number",
+        )?;
+
+        Ok(())
     }
 }
 
@@ -469,9 +539,12 @@ impl AvailablePort {
 }
 
 impl CachedConfig {
-    pub(super) fn mutate_if_loaded<T: FnOnce(&mut StoredConfig, bool)>(&mut self, mutator: T) {
+    pub(super) fn mutate_if_loaded<T: FnOnce(&mut StoredConfig, &mut Option<&'static str>)>(
+        &mut self,
+        mutator: T,
+    ) {
         if let Some(inner) = self.inner.as_mut() {
-            mutator(&mut inner.current_config, inner.dirty);
+            mutator(&mut inner.current_config, &mut inner.validation_error);
 
             inner.current_config.validate_values().unwrap();
 
@@ -482,12 +555,16 @@ impl CachedConfig {
         }
     }
 
-    pub(super) fn read_if_loaded<R, T: FnOnce(&StoredConfig, bool) -> R>(
+    pub(super) fn read_if_loaded<R, T: FnOnce(&StoredConfig, bool, &Option<&'static str>) -> R>(
         &self,
         reader: T,
     ) -> Option<R> {
         if let Some(inner) = self.inner.as_ref() {
-            return Some(reader(&inner.current_config, inner.dirty));
+            return Some(reader(
+                &inner.current_config,
+                inner.dirty,
+                &inner.validation_error,
+            ));
         }
 
         None

@@ -8,10 +8,12 @@ use web_time::Instant;
 
 use common::{
     configurator_protocol::messages::{BatteryResponse, FcStatus},
-    shared_objects::{MotorDirection, MotorPosition, StoredConfig},
+    shared_objects::{AnalogVtxData, MotorDirection, MotorPosition, StoredConfig, VtxChannel},
 };
 
-use crate::drone_connection::{DroneCommunicationResult, serial_connection::SerialPort};
+use crate::drone_connection::{
+    DroneCommunicationResult, LogFetchResult, serial_connection::SerialPort,
+};
 use crate::{
     drone_connection::{DroneCommunicationError, DroneConnection},
     time_wrapper::now,
@@ -149,6 +151,14 @@ impl DroneConnection for ConnectionOwnership {
             .drive_motor(motor_index, direction)
             .await
     }
+
+    async fn query_log(&mut self) -> DroneCommunicationResult<LogFetchResult> {
+        self.connection.as_mut().unwrap().query_log().await
+    }
+
+    async fn query_analog_vtx(&mut self) -> DroneCommunicationResult<AnalogVtxData> {
+        self.connection.as_mut().unwrap().query_analog_vtx().await
+    }
 }
 
 #[derive(Debug)]
@@ -166,11 +176,14 @@ enum Message {
     YawOffsetchanged(String),
     PitchOffsetChanged(String),
     RollOffsetChanged(String),
+    VtxStartPowerChanged(String),
+    VtxMaxPowerChanged(String),
+    VtxChannelChanged(VtxChannel),
     ExecuteOnGui(ExecuteOnGuiCallbackWrapper),
 }
 
 pub struct Gui {
-    motor_settings: MotorSettings,
+    config_view: ConfigView,
     port_picker: SerialPortPicker,
     message_box_message: Option<String>,
     connection: Arc<Mutex<ConnectionState>>,
@@ -181,6 +194,7 @@ pub struct Gui {
     loading_screen: bool,
     left_bar_expanded: bool,
     bottom_bar_expanded: bool,
+    log_panel_expanded: bool,
 }
 
 struct SharedState {
@@ -190,6 +204,8 @@ struct SharedState {
     connected: bool,
     config: CachedConfig,
     motor_count: u8,
+    log_history: String,
+    analog_vtx_state: AnalogVtxData,
 }
 
 impl Default for SharedState {
@@ -201,6 +217,8 @@ impl Default for SharedState {
             last_fc_status: Default::default(),
             config: Default::default(),
             motor_count: 0,
+            log_history: "".into(),
+            analog_vtx_state: AnalogVtxData::new(),
         }
     }
 }
@@ -233,16 +251,19 @@ impl std::fmt::Display for AvailablePort {
 }
 
 #[derive(Default)]
-struct MotorSettings {
+struct ConfigView {
     yaw_offset_string: String,
     pitch_offset_string: String,
     roll_offset_string: String,
+    vtx_start_power: String,
+    vtx_armed_power: String,
 }
 
 struct InnerCachedConfig {
     read_config: StoredConfig,
     current_config: StoredConfig,
     dirty: bool,
+    validation_error: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -257,6 +278,7 @@ impl From<StoredConfig> for CachedConfig {
                 read_config: config.clone(),
                 current_config: config.clone(),
                 dirty: !config.valid_checksum(),
+                validation_error: None,
             }),
         }
     }

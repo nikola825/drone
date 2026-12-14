@@ -8,3 +8,8 @@ zerocopy = { version = "0.8.24", features = ["derive"] }
 embedded-io = { version = "0.6.0" }
 embedded-io-async = { version = "0.6.1" }
 defmt = { version = "1.0.1" }
+
+[dependencies.num-traits]
+version = "0.2"
+default-features = false
+features = ["libm"]

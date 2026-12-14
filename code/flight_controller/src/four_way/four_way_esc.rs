@@ -5,7 +5,7 @@ use zerocopy::{big_endian, Immutable, IntoBytes, KnownLayout, TryFromBytes, Unal
 use crate::{
     esc::{serial::EscCommunicationError, EscMotor, FourWayMotorSet},
     four_way::esc_control::{device_init_flash, device_read, device_reset, device_write},
-    hal::{mcu_utils::reset_fc, Disconnected, Leds, PacketHeaderType, UsbSerialWrapper, ESC_COUNT},
+    hal::{Disconnected, Leds, PacketHeaderType, UsbSerialWrapper, ESC_COUNT},
 };
 
 pub struct FourWayParameters {
@@ -358,7 +358,7 @@ impl FourWayLoopContext {
 
 pub async fn four_way_loop(
     usb: &mut UsbSerialWrapper,
-    params: &mut FourWayParameters,
+    mut params: FourWayParameters,
 ) -> Result<(), Disconnected> {
     unsafe {
         let mut peripherals = cortex_m::Peripherals::steal();
@@ -373,10 +373,10 @@ pub async fn four_way_loop(
     while context.continue_loop {
         let header: FourWayHeader = usb.advance_until_header().await?;
 
-        handle_4way_passthrough_message(usb, params, header, &mut context).await?;
+        handle_4way_passthrough_message(usb, &mut params, header, &mut context).await?;
     }
 
-    reset_fc();
+    Ok(())
 }
 
 async fn handle_4way_passthrough_message(

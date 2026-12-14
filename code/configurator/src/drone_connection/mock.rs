@@ -1,10 +1,11 @@
 use common::{
     configurator_protocol::messages::{BatteryResponse, FcPhase, FcStatus},
-    shared_objects::StoredConfig,
+    shared_objects::{AnalogVtxData, DebugLog, LOG_LINE_SIZE, StoredConfig},
 };
 use log::{debug, info};
+use zerocopy::IntoBytes;
 
-use crate::drone_connection::DroneConnection;
+use crate::drone_connection::{DroneCommunicationResult, DroneConnection, LogFetchResult};
 
 pub struct MockDroneConnection {
     config: StoredConfig,
@@ -110,5 +111,25 @@ impl DroneConnection for MockDroneConnection {
     ) -> Result<(), super::DroneCommunicationError> {
         info!("Driving {motor_index} {direction}");
         Ok(())
+    }
+
+    async fn query_log(&mut self) -> DroneCommunicationResult<LogFetchResult> {
+        let mut log_line = [0; LOG_LINE_SIZE];
+        b"HelloWorld"
+            .write_to_prefix(&mut log_line)
+            .expect("Must be able to write HelloWorld to log line");
+        log_line[10] = 0;
+
+        Ok(LogFetchResult::Logs(vec![DebugLog { line: log_line }]))
+    }
+
+    async fn query_analog_vtx(&mut self) -> DroneCommunicationResult<AnalogVtxData> {
+        info!("Query Analog VTX data");
+
+        Ok(AnalogVtxData {
+            available_power_level_count: 4,
+            available_power_levels: [0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            communication_status: common::shared_objects::AnalogVtxCommunicationStatus::Ok,
+        })
     }
 }

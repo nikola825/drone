@@ -1,6 +1,6 @@
 use std::{sync::mpsc::Sender, time::Duration};
 
-use common::shared_objects::{MotorDirection, MotorPosition};
+use common::shared_objects::{MotorDirection, MotorPosition, VtxChannel};
 use eframe::App;
 use egui::{
     Color32, Id, Modal, RichText, Spinner,
@@ -8,7 +8,7 @@ use egui::{
 };
 
 use crate::{
-    gui::{Gui, Message, MotorSettings, SerialPortPicker, SharedState},
+    gui::{ConfigView, Gui, Message, SerialPortPicker, SharedState},
     time_wrapper::now,
 };
 
@@ -69,6 +69,12 @@ impl App for Gui {
             .show_collapsible(ui, &mut left_expanded, |ui| self.side_bar(ui));
         self.left_bar_expanded = left_expanded;
 
+        let mut right_expanded = self.log_panel_expanded;
+        egui::Panel::right("right")
+            .resizable(true)
+            .show_collapsible(ui, &mut right_expanded, |ui| self.logging_panel(ui));
+        self.log_panel_expanded = right_expanded;
+
         egui::CentralPanel::default_margins().show(ui, |ui| self.main_view(ui));
         ui.ctx().request_repaint_after_secs(1f32);
     }
@@ -96,7 +102,7 @@ impl Gui {
     }
 
     fn main_view(&mut self, ui: &mut egui::Ui) {
-        self.motor_settings.view(ui, &self.state, &self.sender);
+        self.config_view.view(ui, &self.state, &self.sender);
     }
 
     fn bottom_status_bar(&mut self, ui: &mut egui::Ui) {
@@ -231,6 +237,37 @@ impl Gui {
         ui.horizontal_top(|ui| {
             self.port_picker.view(ui, &self.sender);
             ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                if ui.button("\u{f120}").on_hover_text("Open logs").clicked() {
+                    self.log_panel_expanded = true;
+                }
+            })
+        });
+    }
+
+    fn logging_panel(&mut self, ui: &mut egui::Ui) {
+        ui.take_available_space();
+        ui.vertical(|ui| {
+            ui.take_available_space();
+            egui::scroll_area::ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.take_available_space();
+                    let mut log_text: String = if self.state.connected {
+                        if self.state.log_history.is_empty() {
+                            "No logs received yet".into()
+                        } else {
+                            self.state.log_history.clone()
+                        }
+                    } else {
+                        "Logs will appear here once connected".into()
+                    };
+                    ui.add(
+                        egui::TextEdit::multiline(&mut log_text)
+                            .interactive(false)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
         });
     }
 }
@@ -265,7 +302,7 @@ impl SerialPortPicker {
     }
 }
 
-impl MotorSettings {
+impl ConfigView {
     fn view(&self, ui: &mut egui::Ui, state: &SharedState, sender: &Sender<Message>) {
         match state.last_fc_status.fc_phase {
             common::configurator_protocol::messages::FcPhase::Config => {
@@ -286,7 +323,7 @@ impl MotorSettings {
             egui::ScrollArea::both().show(ui, |ui| {
                 let dirty_text = state
                     .config
-                    .read_if_loaded(|config, dirty| {
+                    .read_if_loaded(|config, dirty, last_error| {
                         for motor_index in 0..state.motor_count {
                             let position =
                                 config.motor_positions.get_position_of(motor_index).unwrap();
@@ -377,8 +414,61 @@ impl MotorSettings {
                             }
 
                             ui.end_row();
+
+                            ui.label("Analog VTX status: ");
+                            ui.label(format!("{}", state.analog_vtx_state));
+
+                            ui.end_row();
+
+                            ui.label("VTX channel");
+                            let mut vtx_channel = config.analog_channel;
+                            egui::ComboBox::from_id_salt("VtxChannel")
+                                .selected_text(format!("{}", vtx_channel))
+                                .show_ui(ui, |ui| {
+                                    for channel in VtxChannel::all() {
+                                        ui.selectable_value(
+                                            &mut vtx_channel,
+                                            *channel,
+                                            format!("{}", channel),
+                                        );
+                                    }
+                                });
+
+                            if vtx_channel != config.analog_channel {
+                                sender
+                                    .send(Message::VtxChannelChanged(vtx_channel))
+                                    .unwrap();
+                            }
+
+                            ui.end_row();
+
+                            ui.label("Vtx startup power:");
+                            let mut vtx_start_power: String = self.vtx_start_power.clone();
+                            ui.text_edit_singleline(&mut vtx_start_power);
+
+                            if vtx_start_power != self.vtx_start_power {
+                                sender
+                                    .send(Message::VtxStartPowerChanged(vtx_start_power))
+                                    .unwrap()
+                            }
+
+                            ui.end_row();
+
+                            ui.label("Vtx armed power:");
+                            let mut vtx_armed_power = self.vtx_armed_power.clone();
+                            ui.text_edit_singleline(&mut vtx_armed_power);
+
+                            if vtx_armed_power != self.vtx_armed_power {
+                                sender
+                                    .send(Message::VtxMaxPowerChanged(vtx_armed_power))
+                                    .unwrap()
+                            }
+
+                            ui.end_row();
                         });
-                        if dirty {
+                        if let Some(error) = last_error {
+                            RichText::new(*error).color(Color32::YELLOW).strong()
+                        } else if dirty {
                             RichText::new("DIRTY").color(Color32::RED).strong()
                         } else {
                             RichText::new("STORED").color(Color32::GREEN).strong()

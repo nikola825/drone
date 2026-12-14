@@ -134,6 +134,7 @@ dependencies = [
  "defmt 1.0.1",
  "embedded-io",
  "embedded-io-async",
+ "num-traits",
  "zerocopy 0.8.24",
 ]
 

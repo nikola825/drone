@@ -23,9 +23,9 @@ pub const USB_DEVICE_PRODUCT: &str = "STM32H723 flight controller";
 
 use embassy_stm32::interrupt;
 
+pub use embassy_stm32::peripherals::DMA2_CH1 as DSHOT_DMA;
 pub use embassy_stm32::peripherals::PA11 as USB_DM;
 pub use embassy_stm32::peripherals::PA12 as USB_DP;
-pub use embassy_stm32::peripherals::DMA2_CH1 as DSHOT_DMA;
 pub use embassy_stm32::peripherals::TIM1 as SERVO_TIMER;
 pub use embassy_stm32::peripherals::TIM1 as DSHOT_TIMER;
 pub use embassy_stm32::peripherals::USB_OTG_HS as USB_PERIPHERAL;
@@ -142,7 +142,6 @@ pub fn make_peripherals() -> Peripherals {
 
     peripherals
 }
-
 
 pub fn make_hardware() -> generic_hardware_type!() {
     let peripherals = make_peripherals();

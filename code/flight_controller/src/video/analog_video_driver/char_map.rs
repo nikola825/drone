@@ -1,3 +1,4 @@
+// Inav OSD symbols for MSP video controller
 #[repr(u8)]
 pub enum OSDSymbol {
     Blank = b' ',
