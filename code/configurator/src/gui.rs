@@ -1,14 +1,13 @@
 use std::{
-    fmt::Debug,
-    mem,
-    sync::{Arc, Mutex},
+    collections::HashMap, fmt::Debug, mem, sync::{Arc, Mutex, mpsc::Sender},
 };
 
+use egui::Id;
 use web_time::Instant;
 
 use common::{
     configurator_protocol::messages::{BatteryResponse, FcStatus},
-    shared_objects::{AnalogVtxData, MotorDirection, MotorPosition, StoredConfig, VtxChannel},
+    shared_objects::{AnalogVtxData, MotorDirection, StoredConfig},
 };
 
 use crate::drone_connection::{
@@ -163,31 +162,14 @@ impl DroneConnection for ConnectionOwnership {
 
 #[derive(Debug)]
 enum Message {
-    RefreshPorts,
-    ConnectToPort,
-    Tick,
-    EnterConfigurator,
-    ResetFc,
-    MotorDirectionChosen(u8, MotorDirection),
-    MotorPositionChosen(u8, MotorPosition),
-    ReadConfig,
-    SaveConfig,
-    DismissMessageBox,
-    YawOffsetchanged(String),
-    PitchOffsetChanged(String),
-    RollOffsetChanged(String),
-    VtxStartPowerChanged(String),
-    VtxMaxPowerChanged(String),
-    VtxChannelChanged(VtxChannel),
     ExecuteOnGui(ExecuteOnGuiCallbackWrapper),
 }
 
 pub struct Gui {
-    config_view: ConfigView,
     port_picker: SerialPortPicker,
     message_box_message: Option<String>,
-    connection: Arc<Mutex<ConnectionState>>,
-    state: SharedState,
+    drone_data: DroneData,
+    drone: Drone,
     sender: std::sync::mpsc::Sender<Message>,
     receiver: std::sync::mpsc::Receiver<Message>,
     last_tick: Instant,
@@ -197,7 +179,7 @@ pub struct Gui {
     log_panel_expanded: bool,
 }
 
-struct SharedState {
+struct DroneData {
     last_fc_status_update: Instant,
     last_fc_status: FcStatus,
     battery_status: BatteryResponse,
@@ -208,7 +190,7 @@ struct SharedState {
     analog_vtx_state: AnalogVtxData,
 }
 
-impl Default for SharedState {
+impl Default for DroneData {
     fn default() -> Self {
         Self {
             last_fc_status_update: now(),
@@ -221,6 +203,11 @@ impl Default for SharedState {
             analog_vtx_state: AnalogVtxData::new(),
         }
     }
+}
+
+struct Drone {
+    connection: Arc<Mutex<ConnectionState>>,
+    sender: Sender<Message>
 }
 
 #[derive(Default)]
@@ -250,20 +237,10 @@ impl std::fmt::Display for AvailablePort {
     }
 }
 
-#[derive(Default)]
-struct ConfigView {
-    yaw_offset_string: String,
-    pitch_offset_string: String,
-    roll_offset_string: String,
-    vtx_start_power: String,
-    vtx_armed_power: String,
-}
-
 struct InnerCachedConfig {
     read_config: StoredConfig,
     current_config: StoredConfig,
-    dirty: bool,
-    validation_error: Option<&'static str>,
+    text_edit_values: HashMap<Id, String>,
 }
 
 #[derive(Default)]
@@ -277,8 +254,7 @@ impl From<StoredConfig> for CachedConfig {
             inner: Some(InnerCachedConfig {
                 read_config: config.clone(),
                 current_config: config.clone(),
-                dirty: !config.valid_checksum(),
-                validation_error: None,
+                text_edit_values: HashMap::new(),
             }),
         }
     }

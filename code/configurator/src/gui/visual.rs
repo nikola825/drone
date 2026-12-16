@@ -1,40 +1,42 @@
-use std::{sync::mpsc::Sender, time::Duration};
+use std::{any::type_name, collections::HashMap, fmt::Display, str::FromStr, time::Duration};
 
-use common::shared_objects::{MotorDirection, MotorPosition, VtxChannel};
+use common::shared_objects::{
+    AnalogVtxData, MotorDirection, MotorPosition, StoredConfig, VtxChannel,
+};
 use eframe::App;
 use egui::{
-    Color32, Id, Modal, RichText, Spinner,
+    Button, Color32, Id, Modal, RichText, Spinner,
     epaint::text::{FontInsert, InsertFontFamily},
 };
 
 use crate::{
-    gui::{ConfigView, Gui, Message, SerialPortPicker, SharedState},
+    gui::{Drone, Gui, SerialPortPicker},
     time_wrapper::now,
 };
 
 impl App for Gui {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if let Some(message) = &self.message_box_message.as_ref() {
+        if let Some(message) = self.message_box_message.clone() {
             let modal = Modal::new(Id::new("MessageBox")).show(ui.ctx(), |ui| {
                 ui.set_width(300f32);
                 ui.set_height(100f32);
                 ui.vertical(|ui| {
                     ui.horizontal_centered(|ui| {
                         ui.centered_and_justified(|ui| {
-                            ui.label(*message);
+                            ui.label(message);
                         });
                     });
                     ui.vertical_centered_justified(|ui| {
                         if ui.button("OK").clicked() {
-                            self.sender.send(Message::DismissMessageBox).unwrap();
+                            self.message_box_message = None;
                         }
                     })
                 });
             });
             if modal.should_close() {
-                self.sender.send(Message::DismissMessageBox).unwrap();
+                self.message_box_message = None;
             }
-        } else if let Some(taken_time) = self.connection.lock().unwrap().taken_time() {
+        } else if let Some(taken_time) = self.drone.connection.lock().unwrap().taken_time() {
             let age = web_time::Instant::now() - taken_time;
             if age.as_millis() > 100 {
                 Modal::new(Id::new("BusyModal")).show(ui.ctx(), |ui| {
@@ -80,8 +82,11 @@ impl App for Gui {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if (now() - self.last_tick) > Duration::from_secs(1) {
-            self.sender.send(Message::Tick).unwrap();
+        let elapsed_since_last_tick = now() - self.last_tick;
+        if elapsed_since_last_tick > Duration::from_secs(1) {
+            self.tick(ctx);
+        } else {
+            ctx.request_repaint_after(Duration::from_secs(1) - elapsed_since_last_tick);
         }
         while let Ok(message) = self.receiver.try_recv() {
             self.update(message, ctx);
@@ -93,20 +98,16 @@ impl Gui {
         ui.vertical_centered_justified(|ui| {
             ui.add_space(10f32);
             if ui.button("Start CFG").clicked() {
-                self.sender.send(Message::EnterConfigurator).unwrap();
+                self.enter_configurator();
             }
             if ui.button("Reset FC").clicked() {
-                self.sender.send(Message::ResetFc).unwrap();
+                self.reset_fc();
             }
         });
     }
 
-    fn main_view(&mut self, ui: &mut egui::Ui) {
-        self.config_view.view(ui, &self.state, &self.sender);
-    }
-
     fn bottom_status_bar(&mut self, ui: &mut egui::Ui) {
-        if !self.state.connected {
+        if !self.drone_data.connected {
             ui.horizontal_centered(|ui| {
                 ui.style_mut().spacing.item_spacing.x = 5f32;
                 ui.style_mut().spacing.item_spacing.y = 0f32;
@@ -116,7 +117,7 @@ impl Gui {
                     .on_hover_text("Disconnected");
                 ui.separator();
             });
-        } else if !self.state.last_fc_status.valid {
+        } else if !self.drone_data.last_fc_status.valid {
             ui.horizontal_centered(|ui| {
                 ui.style_mut().spacing.item_spacing.x = 5f32;
                 ui.style_mut().spacing.item_spacing.y = 0f32;
@@ -130,14 +131,14 @@ impl Gui {
             ui.style_mut().spacing.item_spacing.x = 5f32;
             ui.style_mut().spacing.item_spacing.y = 0f32;
 
-            let status_age = now() - self.state.last_fc_status_update;
+            let status_age = now() - self.drone_data.last_fc_status_update;
             let status_age = status_age.as_secs();
 
-            let voltage: f32 = self.state.battery_status.voltage.into();
-            let cell_voltage = voltage / (self.state.battery_status.cell_count as f32);
+            let voltage: f32 = self.drone_data.battery_status.voltage.into();
+            let cell_voltage = voltage / (self.drone_data.battery_status.cell_count as f32);
 
             let (status_emoji, status_color, status_tooltip) =
-                match self.state.last_fc_status.fc_phase {
+                match self.drone_data.last_fc_status.fc_phase {
                     common::configurator_protocol::messages::FcPhase::Disarmed => {
                         ("\u{f637}", Color32::RED, "Connected, disarmed")
                     }
@@ -166,7 +167,7 @@ impl Gui {
                 ui.add(
                     egui::Label::new(format!(
                         "\u{f242}\n{}S",
-                        self.state.battery_status.cell_count
+                        self.drone_data.battery_status.cell_count
                     ))
                     .halign(egui::Align::Center),
                 )
@@ -187,7 +188,7 @@ impl Gui {
                 ui.add(
                     egui::Label::new(format!(
                         "\u{f863}\n{:.1}",
-                        self.state.last_fc_status.inner_duration
+                        self.drone_data.last_fc_status.inner_duration
                     ))
                     .halign(egui::Align::Center),
                 )
@@ -196,7 +197,7 @@ impl Gui {
                 ui.add(
                     egui::Label::new(format!(
                         "\u{f2f2}\n{:.1}",
-                        self.state.last_fc_status.total_duration
+                        self.drone_data.last_fc_status.total_duration
                     ))
                     .halign(egui::Align::Center),
                 )
@@ -205,8 +206,8 @@ impl Gui {
                 ui.add(
                     egui::Label::new(format!(
                         "\u{f363}\u{f063}\n{:.1}-{:.1}",
-                        self.state.last_fc_status.min_measured_period,
-                        self.state.last_fc_status.max_measured_period,
+                        self.drone_data.last_fc_status.min_measured_period,
+                        self.drone_data.last_fc_status.max_measured_period,
                     ))
                     .halign(egui::Align::Center),
                 )
@@ -235,7 +236,7 @@ impl Gui {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_top(|ui| {
-            self.port_picker.view(ui, &self.sender);
+            self.serial_port_picker(ui);
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                 if ui.button("\u{f120}").on_hover_text("Open logs").clicked() {
@@ -253,11 +254,11 @@ impl Gui {
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
                     ui.take_available_space();
-                    let mut log_text: String = if self.state.connected {
-                        if self.state.log_history.is_empty() {
+                    let mut log_text: String = if self.drone_data.connected {
+                        if self.drone_data.log_history.is_empty() {
                             "No logs received yet".into()
                         } else {
-                            self.state.log_history.clone()
+                            self.drone_data.log_history.clone()
                         }
                     } else {
                         "Logs will appear here once connected".into()
@@ -270,16 +271,13 @@ impl Gui {
                 });
         });
     }
-}
-
-impl SerialPortPicker {
-    fn view(&mut self, ui: &mut egui::Ui, sender: &Sender<Message>) {
+    fn serial_port_picker(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_top(|ui| {
             if ui.button("Refresh").clicked() {
-                sender.send(Message::RefreshPorts).unwrap();
+                self.refresh_ports();
             }
 
-            let selected_text = if let Some(selected) = self.selected.as_ref() {
+            let selected_text = if let Some(selected) = self.port_picker.selected.as_ref() {
                 &selected.to_string()
             } else {
                 "Select port"
@@ -287,26 +285,25 @@ impl SerialPortPicker {
             egui::ComboBox::from_id_salt("Select port")
                 .selected_text(selected_text)
                 .show_ui(ui, |ui| {
-                    for port in self.available_ports.iter().as_ref() {
+                    for port in self.port_picker.available_ports.iter().as_ref() {
                         ui.selectable_value(
-                            &mut self.selected,
+                            &mut self.port_picker.selected,
                             Some(port.clone()),
                             port.to_string(),
                         );
                     }
                 });
             if ui.button("Connect").clicked() {
-                sender.send(Message::ConnectToPort).unwrap();
+                self.connect();
+                self.refresh_status();
             }
         });
     }
-}
 
-impl ConfigView {
-    fn view(&self, ui: &mut egui::Ui, state: &SharedState, sender: &Sender<Message>) {
-        match state.last_fc_status.fc_phase {
+    fn main_view(&mut self, ui: &mut egui::Ui) {
+        match self.drone_data.last_fc_status.fc_phase {
             common::configurator_protocol::messages::FcPhase::Config => {
-                self.view_actual(ui, state, sender)
+                self.scrollable_config_view(ui)
             }
             _ => {
                 ui.horizontal_centered(|ui| {
@@ -318,173 +315,255 @@ impl ConfigView {
         }
     }
 
-    fn view_actual(&self, ui: &mut egui::Ui, state: &SharedState, sender: &Sender<Message>) {
+    fn scrollable_config_view(&mut self, ui: &mut egui::Ui) {
         ui.vertical_centered_justified(|ui| {
             egui::ScrollArea::both().show(ui, |ui| {
-                let dirty_text = state
-                    .config
-                    .read_if_loaded(|config, dirty, last_error| {
-                        for motor_index in 0..state.motor_count {
-                            let position =
-                                config.motor_positions.get_position_of(motor_index).unwrap();
-                            let mut new_position = position;
-                            let direction = config.get_direction_of(motor_index);
-                            let mut new_direction = direction;
-                            let available_width = ui.available_width();
-                            ui.horizontal(|ui| {
-                                ui.set_width(available_width);
-                                egui::ComboBox::from_id_salt(format!(
-                                    "MotorPosition{}",
-                                    motor_index
-                                ))
-                                .selected_text(position.to_string())
-                                .width(200f32)
-                                .show_ui(ui, |ui| {
-                                    for possible_position in MotorPosition::all_values() {
-                                        ui.selectable_value(
-                                            &mut new_position,
-                                            possible_position,
-                                            possible_position.to_string(),
-                                        );
-                                    }
-                                });
-                                if new_position != position {
-                                    sender
-                                        .send(Message::MotorPositionChosen(
-                                            motor_index,
-                                            new_position,
-                                        ))
-                                        .unwrap();
-                                }
-
-                                ui.radio_value(
-                                    &mut new_direction,
-                                    MotorDirection::Forward,
-                                    "Forward",
-                                );
-                                ui.radio_value(
-                                    &mut new_direction,
-                                    MotorDirection::Backward,
-                                    "Backward",
-                                );
-
-                                if new_direction != direction {
-                                    sender
-                                        .send(Message::MotorDirectionChosen(
-                                            motor_index,
-                                            new_direction,
-                                        ))
-                                        .unwrap();
-                                }
-                            });
-                        }
-                        egui::Grid::new("YPRConfig").num_columns(2).show(ui, |ui| {
-                            let mut yaw_offset_string = self.yaw_offset_string.clone();
-                            ui.label("Yaw offset:");
-                            ui.text_edit_singleline(&mut yaw_offset_string);
-
-                            if yaw_offset_string != self.yaw_offset_string {
-                                sender
-                                    .send(Message::YawOffsetchanged(yaw_offset_string))
-                                    .unwrap();
-                            }
-
-                            ui.end_row();
-
-                            let mut pitch_offset_string = self.pitch_offset_string.clone();
-                            ui.label("Pitch offset:");
-                            ui.text_edit_singleline(&mut pitch_offset_string);
-
-                            if pitch_offset_string != self.pitch_offset_string {
-                                sender
-                                    .send(Message::PitchOffsetChanged(pitch_offset_string))
-                                    .unwrap();
-                            }
-
-                            ui.end_row();
-
-                            let mut roll_offset_string = self.roll_offset_string.clone();
-                            ui.label("Roll offset:");
-                            ui.text_edit_singleline(&mut roll_offset_string);
-
-                            if roll_offset_string != self.roll_offset_string {
-                                sender
-                                    .send(Message::RollOffsetChanged(roll_offset_string))
-                                    .unwrap();
-                            }
-
-                            ui.end_row();
-
-                            ui.label("Analog VTX status: ");
-                            ui.label(format!("{}", state.analog_vtx_state));
-
-                            ui.end_row();
-
-                            ui.label("VTX channel");
-                            let mut vtx_channel = config.analog_channel;
-                            egui::ComboBox::from_id_salt("VtxChannel")
-                                .selected_text(format!("{}", vtx_channel))
-                                .show_ui(ui, |ui| {
-                                    for channel in VtxChannel::all() {
-                                        ui.selectable_value(
-                                            &mut vtx_channel,
-                                            *channel,
-                                            format!("{}", channel),
-                                        );
-                                    }
-                                });
-
-                            if vtx_channel != config.analog_channel {
-                                sender
-                                    .send(Message::VtxChannelChanged(vtx_channel))
-                                    .unwrap();
-                            }
-
-                            ui.end_row();
-
-                            ui.label("Vtx startup power:");
-                            let mut vtx_start_power: String = self.vtx_start_power.clone();
-                            ui.text_edit_singleline(&mut vtx_start_power);
-
-                            if vtx_start_power != self.vtx_start_power {
-                                sender
-                                    .send(Message::VtxStartPowerChanged(vtx_start_power))
-                                    .unwrap()
-                            }
-
-                            ui.end_row();
-
-                            ui.label("Vtx armed power:");
-                            let mut vtx_armed_power = self.vtx_armed_power.clone();
-                            ui.text_edit_singleline(&mut vtx_armed_power);
-
-                            if vtx_armed_power != self.vtx_armed_power {
-                                sender
-                                    .send(Message::VtxMaxPowerChanged(vtx_armed_power))
-                                    .unwrap()
-                            }
-
-                            ui.end_row();
-                        });
-                        if let Some(error) = last_error {
-                            RichText::new(*error).color(Color32::YELLOW).strong()
-                        } else if dirty {
-                            RichText::new("DIRTY").color(Color32::RED).strong()
-                        } else {
-                            RichText::new("STORED").color(Color32::GREEN).strong()
-                        }
-                    })
-                    .unwrap_or(RichText::new(""));
-                ui.horizontal(|ui| {
-                    if ui.button("Read config").clicked() {
-                        sender.send(Message::ReadConfig).unwrap();
-                    }
-                    if ui.button("Store config").clicked() {
-                        sender.send(Message::SaveConfig).unwrap();
-                    }
-                    ui.label(dirty_text);
-                })
-            });
+                self.config_view(ui);
+            })
         });
     }
+
+    fn config_view(&mut self, ui: &mut egui::Ui) {
+        let validation_errors = self.drone_data.config.mutate_if_loaded(
+            |config, validation_errors, text_edit_values| {
+                Self::all_config_options(
+                    ui,
+                    &self.drone_data.analog_vtx_state,
+                    self.drone_data.motor_count,
+                    config,
+                    validation_errors,
+                    text_edit_values,
+                    &self.drone,
+                );
+            },
+        );
+
+        let allow_config_save = validation_errors.is_empty();
+        ui.horizontal(|ui| {
+            if ui.button("Read config").clicked() {
+                self.read_config();
+            }
+            if ui
+                .add_enabled(allow_config_save, Button::new("Store config"))
+                .clicked()
+            {
+                self.save_config();
+            }
+        });
+        ui.vertical(|ui| {
+            if allow_config_save {
+                let (color, text) = match self.drone_data.config.get_config_status_description() {
+                    super::logic::ConfigStatus::NotLoaded => (Color32::RED, "Config not loaded"),
+                    super::logic::ConfigStatus::Fresh => (
+                        Color32::RED,
+                        "Config on FC is not valid - FC was likely erased recently",
+                    ),
+                    super::logic::ConfigStatus::Dirty => (Color32::RED, "Config not saved"),
+                    super::logic::ConfigStatus::Saved => (Color32::GREEN, "Config saved"),
+                };
+
+                ui.label(RichText::new(text).color(color).strong());
+            }
+            for error in validation_errors {
+                ui.label(RichText::new(error).color(Color32::RED).strong());
+            }
+        });
+    }
+
+    fn all_config_options(
+        ui: &mut egui::Ui,
+        analog_vtx_state: &AnalogVtxData,
+        motor_count: u8,
+        config: &mut StoredConfig,
+        validation_errors: &mut Vec<String>,
+        text_edit_values: &mut HashMap<Id, String>,
+        drone: &Drone,
+    ) {
+        for motor_index in 0..motor_count {
+            let position = config.motor_positions.get_position_of(motor_index).unwrap();
+            let direction = config.get_direction_of(motor_index);
+            let mut new_direction = direction;
+            let available_width = ui.available_width();
+            ui.horizontal(|ui| {
+                ui.set_width(available_width);
+                Self::setting_combo_box(
+                    ui,
+                    position,
+                    &MotorPosition::all_values(),
+                    Some(format!("MotorPosition{}", motor_index)),
+                    |new_position| {
+                        Self::change_motor_position_in_config(config, motor_index, new_position);
+                    },
+                );
+
+                ui.radio_value(&mut new_direction, MotorDirection::Forward, "Forward");
+                ui.radio_value(&mut new_direction, MotorDirection::Backward, "Backward");
+
+                if new_direction != direction {
+                    config.set_direction_of(motor_index, new_direction);
+                    drone.drive_motor(motor_index, new_direction);
+                }
+            });
+        }
+
+        egui::Grid::new("YPRConfig").num_columns(2).show(ui, |ui| {
+            ui.label("Yaw offset:");
+            Self::seting_parsing_text_box::<f32>(
+                ui,
+                config.yaw_offset.into(),
+                None,
+                |yaw_offset| {
+                    config.yaw_offset = yaw_offset.into();
+                },
+                text_edit_values,
+                "Yaw offset",
+                validation_errors,
+            );
+
+            ui.end_row();
+
+            ui.label("Pitch offset:");
+            Self::seting_parsing_text_box::<f32>(
+                ui,
+                config.pitch_offset.into(),
+                None,
+                |pitch_offset| {
+                    config.pitch_offset = pitch_offset.into();
+                },
+                text_edit_values,
+                "Pitch offset",
+                validation_errors,
+            );
+
+            ui.end_row();
+
+            ui.label("Roll offset:");
+            Self::seting_parsing_text_box::<f32>(
+                ui,
+                config.roll_offset.into(),
+                None,
+                |roll_offset| {
+                    config.roll_offset = roll_offset.into();
+                },
+                text_edit_values,
+                "Roll offset",
+                validation_errors,
+            );
+
+            ui.end_row();
+
+            ui.label("Analog VTX status: ");
+            ui.label(format!("{}", analog_vtx_state));
+
+            ui.end_row();
+
+            ui.label("VTX channel");
+            Self::setting_combo_box(
+                ui,
+                config.analog_channel,
+                &VtxChannel::all(),
+                Some(format!("VtxChannel")),
+                |new_channel| {
+                    config.analog_channel = new_channel;
+                },
+            );
+
+            ui.end_row();
+
+            ui.label("Vtx startup power (dBm):");
+            Self::seting_parsing_text_box::<u8>(
+                ui,
+                config.analog_vtx_start_power_dbm.into(),
+                None,
+                |analog_vtx_start_power_dbm| {
+                    config.analog_vtx_start_power_dbm = analog_vtx_start_power_dbm.into();
+                },
+                text_edit_values,
+                "Vtx startup power",
+                validation_errors,
+            );
+
+            ui.end_row();
+
+            ui.label("Vtx armed power (dBm):");
+            Self::seting_parsing_text_box::<u8>(
+                ui,
+                config.analog_vtx_armed_power_dbm.into(),
+                None,
+                |analog_vtx_armed_power_dbm| {
+                    config.analog_vtx_armed_power_dbm = analog_vtx_armed_power_dbm.into();
+                },
+                text_edit_values,
+                "Vtx armed power",
+                validation_errors,
+            );
+
+            ui.end_row();
+        });
+    }
+
+    fn setting_combo_box<T: Display + Clone + Copy + PartialEq<T>>(
+        ui: &mut egui::Ui,
+        value: T,
+        options: &[T],
+        id: Option<String>,
+        mutator: impl FnOnce(T),
+    ) {
+        let id = id.map_or_else(|| ui.next_auto_id(), |x| Id::new(x));
+
+        let mut current_value = value.clone();
+
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(format!("{}", current_value))
+            .width(200f32)
+            .show_ui(ui, |ui| {
+                for possible_position in options {
+                    ui.selectable_value(
+                        &mut current_value,
+                        *possible_position,
+                        possible_position.to_string(),
+                    );
+                }
+            });
+
+        if current_value != value {
+            mutator(current_value);
+        }
+    }
+
+    fn seting_parsing_text_box<T: FromStr + Display + PartialEq>(
+        ui: &mut egui::Ui,
+        value: T,
+        id: Option<String>,
+        mutator: impl FnOnce(T),
+        text_edit_values: &mut HashMap<Id, String>,
+        name: &str,
+        validation_errors: &mut Vec<String>,
+    ) {
+        let id = id.map_or_else(|| ui.next_auto_id(), |x| Id::new(x));
+
+        if !text_edit_values.contains_key(&id) {
+            println!("Insert {}", value);
+            text_edit_values.insert(id, format!("{}", value));
+        }
+
+        let current_value = text_edit_values
+            .get_mut(&id)
+            .expect("Guaranteed to be inserted a few lines above");
+
+        ui.text_edit_singleline(current_value);
+
+        match current_value.parse::<T>() {
+            Ok(new_value) => {
+                if new_value != value {
+                    mutator(new_value);
+                }
+            }
+            Err(_) => {
+                validation_errors.push(format!("{} is not a valid {}", name, type_name::<T>()));
+            }
+        }
+    }
 }
+
+impl SerialPortPicker {}

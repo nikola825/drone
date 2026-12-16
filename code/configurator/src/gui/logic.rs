@@ -1,12 +1,12 @@
 use std::{
-    str::FromStr,
-    sync::{Arc, Mutex, mpsc::Sender},
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock, mpsc::Sender},
     time::Duration,
 };
 
-use common::shared_objects::{MotorDirection, MotorPosition, StoredConfig, VtxChannel};
+use common::shared_objects::{MotorDirection, MotorPosition, StoredConfig};
 use eframe::CreationContext;
-use egui::TextStyle;
+use egui::{Context, Id, TextStyle};
 use log::info;
 
 use crate::{
@@ -16,23 +16,28 @@ use crate::{
         serial_connection::{SerialError, SerialPort},
     },
     gui::{
-        AvailablePort, CachedConfig, ConfigView, ConnectionOwnership, ConnectionState,
+        AvailablePort, CachedConfig, ConnectionOwnership, ConnectionState, Drone, DroneData,
         ExecuteOnGuiCallback, Gui,
         Message::{self},
-        SerialPortPicker, SharedState,
+        SerialPortPicker,
     },
     time_wrapper::now,
 };
 
+static EGUI_CONTEXT: OnceLock<Context> = OnceLock::new();
+
 impl Gui {
     pub fn new(cc: &CreationContext<'_>) -> Self {
+        EGUI_CONTEXT.set(cc.egui_ctx.clone()).unwrap();
         Self::style(&cc.egui_ctx);
         let (sender, receiver) = std::sync::mpsc::channel();
         Gui {
-            connection: Arc::new(Mutex::new(ConnectionState::Disconnected)),
-            config_view: ConfigView::default(),
+            drone: Drone {
+                connection: Arc::new(Mutex::new(ConnectionState::Disconnected)),
+                sender: sender.clone(),
+            },
             port_picker: SerialPortPicker::default(),
-            state: SharedState::default(),
+            drone_data: DroneData::default(),
             sender,
             receiver,
             last_tick: now(),
@@ -76,57 +81,13 @@ impl Gui {
     fn handle_message(
         &mut self,
         message: Message,
-        ctx: &egui::Context,
+        _ctx: &egui::Context,
     ) -> Result<(), DroneCommunicationError> {
         match message {
-            Message::RefreshPorts => {
-                self.refresh_ports();
-            }
-            Message::DismissMessageBox => {
-                self.message_box_message = None;
-            }
-            Message::ConnectToPort => {
-                self.connect();
-                self.refresh_status()?;
-            }
-            Message::Tick => self.tick(ctx)?,
-            Message::EnterConfigurator => self.enter_configurator()?,
-            Message::ResetFc => self.reset_fc()?,
-            Message::ReadConfig => self.read_config()?,
-            Message::MotorPositionChosen(motor, position) => {
-                self.motor_position_chosen(motor, position)
-            }
-            Message::MotorDirectionChosen(motor, direction) => {
-                self.motor_direction_chosen(motor, direction)?
-            }
-            Message::YawOffsetchanged(offset_string) => {
-                self.config_view.update_yaw(offset_string);
-                self.try_apply_string_settings();
-            }
-            Message::PitchOffsetChanged(offset_string) => {
-                self.config_view.update_pitch(offset_string);
-                self.try_apply_string_settings();
-            }
-            Message::RollOffsetChanged(offset_string) => {
-                self.config_view.update_roll(offset_string);
-                self.try_apply_string_settings();
-            }
-            Message::SaveConfig => self.save_config()?,
             Message::ExecuteOnGui(mesage) => {
                 self.loading_screen = false;
                 let callback = mesage.callback;
                 callback(self)?;
-            }
-            Message::VtxChannelChanged(channel) => {
-                self.vtx_channel_chosen(channel);
-            }
-            Message::VtxStartPowerChanged(start_power) => {
-                self.config_view.update_vtx_start_power(start_power);
-                self.try_apply_string_settings();
-            }
-            Message::VtxMaxPowerChanged(max_power) => {
-                self.config_view.update_vtx_armed_power(max_power);
-                self.try_apply_string_settings();
             }
         }
 
@@ -139,9 +100,10 @@ impl Gui {
                 callback,
             }))
             .unwrap();
+        EGUI_CONTEXT.get().unwrap().request_repaint();
     }
 
-    fn refresh_ports(&mut self) {
+    pub(super) fn refresh_ports(&mut self) {
         let picker = &mut self.port_picker;
 
         picker.available_ports.clear();
@@ -189,24 +151,23 @@ impl Gui {
     }
 
     fn disconnect(&mut self, error_message: Option<&str>) {
-        *self.connection.lock().unwrap() = ConnectionState::Disconnected;
-        self.state = SharedState::default();
+        *self.drone.connection.lock().unwrap() = ConnectionState::Disconnected;
+        self.drone_data = DroneData::default();
         if let Some(error_message) = error_message {
             self.show_message(error_message);
         }
     }
 
-    fn tick(&mut self, ctx: &egui::Context) -> Result<(), DroneCommunicationError> {
+    pub(super) fn tick(&mut self, ctx: &egui::Context) {
+        info!("Tick");
         self.last_tick = now();
         if !self.loading_screen {
-            self.refresh_status()?;
+            self.refresh_status();
         }
         ctx.request_repaint_after(Duration::from_secs(1));
-
-        Ok(())
     }
 
-    fn connect(&mut self) {
+    pub(super) fn connect(&mut self) {
         if let Some(port) = self.port_picker.selected.clone() {
             self.disconnect(None);
             let sender = self.sender.clone();
@@ -227,7 +188,11 @@ impl Gui {
                                     info!(
                                         "Connection successful, drone responding to MSP messages"
                                     );
-                                    gui.connection.lock().unwrap().release(drone_connection);
+                                    gui.drone
+                                        .connection
+                                        .lock()
+                                        .unwrap()
+                                        .release(drone_connection);
                                 } else {
                                     gui.show_message("USB serial port opened successfully but communication with FC could not be done");
                                 }
@@ -246,23 +211,13 @@ impl Gui {
         }
     }
 
-    fn take_connection(&mut self, f: impl FnOnce(ConnectionOwnership, Sender<Message>)) {
-        let mut conenction = self.connection.lock().unwrap();
-        let owned_connection = conenction.take();
-
-        if let Some(owned_connection) = owned_connection {
-            let ownership = ConnectionOwnership::new(self.connection.clone(), owned_connection);
-            f(ownership, self.sender.clone());
-        }
-    }
-
-    fn refresh_status(&mut self) -> Result<(), DroneCommunicationError> {
+    pub(super) fn refresh_status(&mut self) {
         let vtx_needs_refresh = self
-            .state
+            .drone_data
             .analog_vtx_state
             .communication_status
             .might_change();
-        self.take_connection(|mut connection, sender| {
+        self.drone.take_connection(|mut connection, sender| {
             spawn_async(async move {
                 let battery_status = connection.query_battery().await;
                 let status = connection.query_status().await;
@@ -276,63 +231,60 @@ impl Gui {
                 Self::execute_on_gui(
                     &sender,
                     Box::new(move |gui| {
-                        gui.state.battery_status = battery_status?;
+                        gui.drone_data.battery_status = battery_status?;
                         let status = status?;
-                        gui.state.connected = true;
+                        gui.drone_data.connected = true;
 
                         if status.valid {
-                            gui.state.last_fc_status_update = now();
-                            gui.state.last_fc_status = status;
+                            gui.drone_data.last_fc_status_update = now();
+                            gui.drone_data.last_fc_status = status;
                             status
                         } else {
-                            gui.state.last_fc_status
+                            gui.drone_data.last_fc_status
                         };
 
                         let logs = logs_result?;
                         match logs {
                             LogFetchResult::Logs(logs) => {
                                 for log in logs {
-                                    gui.state.log_history += log.as_str();
+                                    gui.drone_data.log_history += log.as_str();
                                 }
                             }
                             LogFetchResult::LoggingDisabled => {
-                                gui.state.log_history =
+                                gui.drone_data.log_history =
                                     "Flight controller built with logging disabled".into();
                             }
                         };
 
                         if let Some(vtx_data) = vtx_data {
                             let vtx_data = vtx_data?;
-                            gui.state.analog_vtx_state = vtx_data;
+                            gui.drone_data.analog_vtx_state = vtx_data;
                         }
                         Ok(())
                     }),
                 );
             });
         });
-
-        Ok(())
     }
 
-    fn enter_configurator(&mut self) -> Result<(), DroneCommunicationError> {
-        self.take_connection(|mut connection, sender| {
+    pub(super) fn enter_configurator(&mut self) {
+        self.drone.take_connection(|mut connection, sender| {
             spawn_async(async move {
                 let enter_configurator_result = connection.enter_configurator().await;
                 Self::execute_on_gui(
                     &sender,
                     Box::new(move |gui| {
                         enter_configurator_result?;
-                        gui.read_config()
+                        gui.read_config();
+                        Ok(())
                     }),
                 );
             });
         });
-
-        Ok(())
     }
 
-    fn reset_fc(&mut self) -> Result<(), DroneCommunicationError> {
-        self.take_connection(|mut connection, sender| {
+    pub(super) fn reset_fc(&mut self) {
+        self.drone.take_connection(|mut connection, sender| {
             spawn_async(async move {
                 let result = connection.reset_fc().await;
                 if result.is_ok() {
@@ -349,12 +301,10 @@ impl Gui {
                 );
             });
         });
-
-        Ok(())
     }
 
-    fn read_config(&mut self) -> Result<(), DroneCommunicationError> {
-        self.take_connection(|mut connection, sender| {
+    pub(super) fn read_config(&mut self) {
+        self.drone.take_connection(|mut connection, sender| {
             spawn_async(async move {
                 let config = connection.read_config().await;
                 let motor_count = connection.query_motor_count().await;
@@ -363,167 +313,51 @@ impl Gui {
                     &sender,
                     Box::new(move |gui| {
                         let config = config?;
-                        gui.config_view.new_config(&config);
-                        gui.state.config = config.into();
-                        gui.state.motor_count = motor_count?;
+                        gui.drone_data.config = config.into();
+                        gui.drone_data.motor_count = motor_count?;
 
                         Ok(())
                     }),
                 );
             });
         });
-
-        Ok(())
     }
 
-    fn motor_position_chosen(&mut self, motor: u8, new_position: MotorPosition) {
-        self.state.config.mutate_if_loaded(|config, _| {
-            let old_motor_at_position = config.motor_positions[new_position];
-
-            if old_motor_at_position == motor {
-                return;
-            }
-
-            let current_position_of_this_motor =
-                config.motor_positions.get_position_of(motor).unwrap();
-
-            config.motor_positions[current_position_of_this_motor] = old_motor_at_position;
-            config.motor_positions[new_position] = motor;
-        });
-    }
-
-    fn motor_direction_chosen(
-        &mut self,
+    pub(super) fn change_motor_position_in_config(
+        config: &mut StoredConfig,
         motor: u8,
-        direction: MotorDirection,
-    ) -> Result<(), DroneCommunicationError> {
-        self.take_connection(|mut connection, sender| {
-            spawn_async(async move {
-                let drive_result = connection.drive_motor(motor, direction).await;
+        new_position: MotorPosition,
+    ) {
+        let old_motor_at_position = config.motor_positions[new_position];
 
-                Self::execute_on_gui(
-                    &sender,
-                    Box::new(move |gui| {
-                        drive_result?;
-                        gui.state.config.mutate_if_loaded(|config, _| {
-                            config.set_direction_of(motor, direction);
-                        });
-                        Ok(())
-                    }),
-                );
-            });
-        });
-        Ok(())
+        if old_motor_at_position == motor {
+            return;
+        }
+
+        let current_position_of_this_motor = config.motor_positions.get_position_of(motor).unwrap();
+
+        config.motor_positions[current_position_of_this_motor] = old_motor_at_position;
+        config.motor_positions[new_position] = motor;
     }
 
-    fn vtx_channel_chosen(&mut self, channel: VtxChannel) {
-        self.state.config.mutate_if_loaded(|config, _| {
-            config.analog_channel = channel;
-        });
-    }
-
-    fn try_apply_string_settings(&mut self) {
-        self.state
-            .config
-            .mutate_if_loaded(|config, validation_error| {
-                let result = self.config_view.try_apply(config);
-                if let Err(error) = result {
-                    *validation_error = Some(error);
-                } else {
-                    *validation_error = None;
-                }
-            });
-    }
-
-    fn save_config(&mut self) -> Result<(), DroneCommunicationError> {
-        if let Some(config) = self.state.config.inner.as_ref() {
-            let mut config_to_store = config.current_config.clone();
-
-            let result = self.config_view.try_apply(&mut config_to_store);
-
-            if result.is_ok() {
-                self.take_connection(|mut connection, sender| {
-                    spawn_async(async move {
-                        let result = connection.save_config(config_to_store).await;
-                        Self::execute_on_gui(
-                            &sender,
-                            Box::new(move |gui| {
-                                result?;
-                                gui.read_config()
-                            }),
-                        );
-                    });
+    pub(super) fn save_config(&mut self) {
+        self.drone_data.config.read_if_loaded(|config| {
+            let mut config_to_store = config.clone();
+            config_to_store.update_checksum();
+            self.drone.take_connection(|mut connection, sender| {
+                spawn_async(async move {
+                    let result = connection.save_config(config_to_store).await;
+                    Self::execute_on_gui(
+                        &sender,
+                        Box::new(move |gui| {
+                            result?;
+                            gui.read_config();
+                            Ok(())
+                        }),
+                    );
                 });
-            } else if let Err(error) = result {
-                self.show_message(error);
-            }
-        }
-
-        Ok(())
-    }
-}
-
-impl ConfigView {
-    fn new_config(&mut self, config: &StoredConfig) {
-        *self = Self {
-            yaw_offset_string: format!("{}", config.yaw_offset),
-            pitch_offset_string: format!("{}", config.pitch_offset),
-            roll_offset_string: format!("{}", config.roll_offset),
-            vtx_start_power: format!("{}", config.analog_vtx_start_power_dbm),
-            vtx_armed_power: format!("{}", config.analog_vtx_armed_power_dbm),
-        }
-    }
-
-    fn update_yaw(&mut self, yaw: String) {
-        self.yaw_offset_string = yaw;
-    }
-
-    fn update_pitch(&mut self, yaw: String) {
-        self.pitch_offset_string = yaw;
-    }
-
-    fn update_roll(&mut self, yaw: String) {
-        self.roll_offset_string = yaw;
-    }
-
-    fn update_vtx_start_power(&mut self, start_power: String) {
-        self.vtx_start_power = start_power;
-    }
-
-    fn update_vtx_armed_power(&mut self, armed_power: String) {
-        self.vtx_armed_power = armed_power;
-    }
-
-    fn try_parse<P: FromStr>(input: &str, error_message: &'static str) -> Result<P, &'static str> {
-        match input.parse::<P>() {
-            Ok(result) => Ok(result),
-            Err(_) => Err(error_message),
-        }
-    }
-
-    fn try_apply(&self, config: &mut StoredConfig) -> Result<(), &'static str> {
-        config.yaw_offset =
-            Self::try_parse::<f32>(&self.yaw_offset_string, "Yaw offset is not a valid float")?
-                .into();
-        config.pitch_offset = Self::try_parse::<f32>(
-            &self.pitch_offset_string,
-            "Pitch offset is not a valid float",
-        )?
-        .into();
-        config.roll_offset =
-            Self::try_parse::<f32>(&self.roll_offset_string, "Roll offset is not a valid float")?
-                .into();
-
-        config.analog_vtx_start_power_dbm = Self::try_parse::<u8>(
-            &self.vtx_start_power,
-            "Vtx start power is not a valid number",
-        )?;
-        config.analog_vtx_armed_power_dbm = Self::try_parse::<u8>(
-            &self.vtx_armed_power,
-            "Vtx start power is not a valid number",
-        )?;
-
-        Ok(())
+            });
+        });
     }
 }
 
@@ -538,36 +372,79 @@ impl AvailablePort {
     }
 }
 
+#[derive(Debug)]
+pub(super) enum ConfigStatus {
+    NotLoaded,
+    Fresh,
+    Dirty,
+    Saved,
+}
+
 impl CachedConfig {
-    pub(super) fn mutate_if_loaded<T: FnOnce(&mut StoredConfig, &mut Option<&'static str>)>(
+    pub(super) fn mutate_if_loaded<
+        T: FnOnce(&mut StoredConfig, &mut Vec<String>, &mut HashMap<Id, String>),
+    >(
         &mut self,
         mutator: T,
-    ) {
+    ) -> Vec<String> {
+        let mut validation_errors = Vec::new();
         if let Some(inner) = self.inner.as_mut() {
-            mutator(&mut inner.current_config, &mut inner.validation_error);
+            mutator(
+                &mut inner.current_config,
+                &mut validation_errors,
+                &mut inner.text_edit_values,
+            );
 
             inner.current_config.validate_values().unwrap();
 
             inner.current_config.update_checksum();
+        }
 
-            inner.dirty = (inner.current_config != inner.read_config)
-                || (!inner.read_config.valid_checksum());
+        validation_errors
+    }
+
+    pub(super) fn read_if_loaded<T: FnOnce(&StoredConfig)>(&self, reader: T) {
+        if let Some(inner) = self.inner.as_ref() {
+            reader(&inner.current_config);
         }
     }
 
-    pub(super) fn read_if_loaded<R, T: FnOnce(&StoredConfig, bool, &Option<&'static str>) -> R>(
-        &self,
-        reader: T,
-    ) -> Option<R> {
+    pub fn get_config_status_description(&self) -> ConfigStatus {
         if let Some(inner) = self.inner.as_ref() {
-            return Some(reader(
-                &inner.current_config,
-                inner.dirty,
-                &inner.validation_error,
-            ));
+            if inner.current_config == inner.read_config {
+                if inner.read_config.valid_checksum() {
+                    ConfigStatus::Saved
+                } else {
+                    ConfigStatus::Fresh
+                }
+            } else {
+                ConfigStatus::Dirty
+            }
+        } else {
+            ConfigStatus::NotLoaded
         }
+    }
+}
 
-        None
+impl Drone {
+    fn take_connection(&self, f: impl FnOnce(ConnectionOwnership, Sender<Message>)) {
+        let mut conenction = self.connection.lock().unwrap();
+        let owned_connection = conenction.take();
+
+        if let Some(owned_connection) = owned_connection {
+            let ownership = ConnectionOwnership::new(self.connection.clone(), owned_connection);
+            f(ownership, self.sender.clone());
+        }
+    }
+
+    pub(super) fn drive_motor(&self, motor: u8, direction: MotorDirection) {
+        self.take_connection(|mut connection, sender| {
+            spawn_async(async move {
+                let drive_result = connection.drive_motor(motor, direction).await;
+
+                Gui::execute_on_gui(&sender, Box::new(move |_| drive_result));
+            });
+        });
     }
 }
 
